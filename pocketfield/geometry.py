@@ -161,6 +161,91 @@ def _anchor_coord_map(
     return coordMap, zero_translation
 
 
+def _anchor_frozen_indices(mol: Any, relax_radius: int = 1) -> list[int]:
+    """Anchor heavy atoms to freeze during UFF, with the connection region relaxed.
+
+    Freezing every anchor atom while the linker moves strains the junction
+    bond angles. Instead, freeze only anchor atoms that are more than
+    *relax_radius* bonds (within the anchor subgraph) from any connection
+    atom; the connection atoms (tagged ``pocketfield_anchor_map``), their
+    immediate neighbours, and the linker stay free to relax.
+
+    Any ring that overlaps the relaxed region is relaxed in full (and this
+    propagates through fused ring systems and across biaryl single bonds): a
+    rigid ring cannot relieve strain by moving one atom alone, so it must be
+    released as a unit or it distorts.
+
+    Falls back to freezing every anchor atom when no connection atoms are
+    tagged (single-replacement mode marks the connection with an isotope that
+    is stripped before optimisation).
+    """
+    from collections import deque
+
+    anchor_set = {
+        atom.GetIdx()
+        for atom in mol.GetAtoms()
+        if atom.HasProp("pocketfield_anchor") and atom.GetAtomicNum() > 1
+    }
+    connection = [
+        atom.GetIdx()
+        for atom in mol.GetAtoms()
+        if atom.HasProp("pocketfield_anchor_map") and atom.GetAtomicNum() > 1
+    ]
+    if not connection:
+        return sorted(anchor_set)
+
+    relax: set[int] = set()
+    for start in connection:
+        queue = deque([(start, 0)])
+        seen = {start}
+        while queue:
+            idx, dist = queue.popleft()
+            if dist > relax_radius:
+                continue
+            relax.add(idx)
+            if dist == relax_radius:
+                continue
+            for neighbour in mol.GetAtomWithIdx(idx).GetNeighbors():
+                nidx = neighbour.GetIdx()
+                if nidx in anchor_set and nidx not in seen:
+                    seen.add(nidx)
+                    queue.append((nidx, dist + 1))
+
+    # Expand to whole rings touching the relaxed region (fixpoint over fused
+    # systems), so aromatic/aliphatic rings move rigidly instead of deforming.
+    # A released aromatic ring also pulls linked aromatic neighbours with it:
+    # a biaryl (biphenyl) single bond between two aromatic atoms cannot twist
+    # one ring while the other stays frozen without straining the junction.
+    rings = [set(ring) for ring in mol.GetRingInfo().AtomRings()]
+    changed = True
+    while changed:
+        changed = False
+        for ring in rings:
+            if ring & relax and not ring <= relax:
+                relax |= ring
+                changed = True
+                continue
+            if ring & relax:
+                continue
+            for idx in ring:
+                atom = mol.GetAtomWithIdx(idx)
+                if not atom.GetIsAromatic():
+                    continue
+                for neighbour in atom.GetNeighbors():
+                    nidx = neighbour.GetIdx()
+                    if nidx not in relax or not neighbour.GetIsAromatic():
+                        continue
+                    bond = mol.GetBondBetweenAtoms(idx, nidx)
+                    if str(bond.GetBondType()) == "SINGLE":
+                        relax |= ring
+                        changed = True
+                        break
+                if ring & relax:
+                    break
+
+    return [idx for idx in sorted(anchor_set) if idx not in relax]
+
+
 def _fit_to_anchor_pose(mol: Any, anchor_pose: dict[str, Any], conf_id: int = 0) -> None:
     target = np.asarray(anchor_pose["heavy_coords"], dtype=np.float64)
     if target.size == 0:
@@ -315,6 +400,47 @@ def _linker_anchor_mapping(mol: Any) -> dict[int, int]:
                 )
                 break
     return mapping
+
+
+def _linker_attachment_coord_map(
+    Chem: Any,
+    mol: Any,
+    anchor_pose: dict[str, Any],
+    translation: tuple[float, float, float],
+) -> dict[int, Any]:
+    """Pin linker attachment atoms to the anchor dummy-tip coordinates.
+
+    In bridge mode the linker's attachment heavy atoms (tagged
+    ``pocketfield_linker_map``) replace the anchor dummies, bonding to the
+    anchor's connection atoms. Pinning each to the dummy-tip coordinate — the
+    SDF position of the dummy it replaces — closes the linker between the two
+    fixed anchor points before embedding, so the distance-geometry embed only
+    has to resolve the linker's free internal torsions.
+
+    Returns a coordMap in the same origin-centred frame as
+    :func:`_anchor_coord_map` (i.e. SDF coordinates minus *translation*).
+    """
+    from rdkit import Geometry
+
+    coord_map: dict[int, Any] = {}
+    dummy_coords = anchor_pose.get("dummy_coords", {})
+    if not dummy_coords:
+        return coord_map
+    link_to_anchor = _linker_anchor_mapping(mol)
+    cx, cy, cz = translation
+    for atom in mol.GetAtoms():
+        if not (atom.HasProp("pocketfield_linker_map") and atom.GetAtomicNum() > 1):
+            continue
+        anchor_map = link_to_anchor.get(atom.GetIntProp("pocketfield_linker_map"))
+        if anchor_map is None:
+            continue
+        target = dummy_coords.get(anchor_map)
+        if target is None:
+            continue
+        coord_map[atom.GetIdx()] = Geometry.Point3D(
+            target[0] - cx, target[1] - cy, target[2] - cz
+        )
+    return coord_map
 
 
 def _mean_direction(directions: list[list[float]]) -> np.ndarray:

@@ -154,6 +154,7 @@ def grow(args: argparse.Namespace) -> None:
         fragment_library=args.fragment_library,
         linker_library=args.linker_library,
         max_heavy_atoms=args.max_heavy_atoms,
+        max_linker_atoms=args.max_linker_atoms,
         max_clash_score=args.max_clash_score,
         max_field_score=args.max_field_score,
         sector_match_weight=args.sector_match_weight,
@@ -219,6 +220,7 @@ def design(args: argparse.Namespace) -> None:
             fragment_library=args.fragment_library,
             linker_library=args.linker_library,
             max_heavy_atoms=args.max_heavy_atoms,
+            max_linker_atoms=args.max_linker_atoms,
             max_clash_score=args.max_clash_score,
             max_field_score=args.max_field_score,
             sector_match_weight=args.sector_match_weight,
@@ -277,7 +279,10 @@ def _inspect_paths(args: argparse.Namespace) -> dict[str, Path]:
 
 def _build_inspection_report(paths: dict[str, Path], top: int) -> dict[str, object]:
     top = max(1, top)
-    sectors = _read_required_json(paths["sector_coefficients"])
+    # sector_coefficients.json is skipped under --drop-2d (the 2D vector match is
+    # anti-predictive of 3D fit), so inspection degrades gracefully to the
+    # geometry-only dummy assignments and the 3D candidate summary.
+    sectors = _read_optional_json(paths.get("sector_coefficients")) or {}
     fragments_payload = _read_optional_json(paths.get("fragment_features"))
     linkers_payload = _read_optional_json(paths.get("linker_features"))
     assignments_payload = _read_optional_json(paths.get("dummy_assignments"))
@@ -734,6 +739,15 @@ def _add_grow_arguments(parser: argparse.ArgumentParser, include_inputs: bool = 
         type=int,
         default=None,
         help="Optional hard cap on heavy atom count. Default: no hard cap (size is ranked via the soft penalty instead).",
+    )
+    parser.add_argument(
+        "--max-linker-atoms",
+        type=int,
+        default=None,
+        help="Optional hard cap on a linker's heavy-atom count (bridge mode only). "
+        "Linkers larger than this are dropped before any 3D embedding; large, "
+        "flexible linkers mostly fail closure and add nothing to field fit. "
+        "Default: no cap.",
     )
     parser.add_argument(
         "--diversity-threshold",

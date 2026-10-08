@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import random
 from pathlib import Path
 from typing import Any
 
@@ -54,18 +55,15 @@ def _fragment_sector_cover(
     return result
 
 
-def _enumerate_fragments(
-    fragment_rankings: dict[int, list[dict[str, Any]]],
-) -> list[Any]:
-    """Unique fragments across all sector rankings, in stable (name) order.
+def _enumerate_fragments(fragments: list[Any]) -> list[Any]:
+    """Unique fragments in stable (name) order.
 
     Used by the drop-2d path to grow every fragment instead of the top-N by
     vector-match, letting the 3D score do the ranking.
     """
     seen: dict[str, Any] = {}
-    for ranked in fragment_rankings.values():
-        for item in ranked:
-            seen.setdefault(item["fragment_name"], item["fragment"])
+    for fragment in fragments:
+        seen.setdefault(fragment.name, fragment)
     return [seen[name] for name in sorted(seen)]
 
 
@@ -133,6 +131,9 @@ def _growth_requests(
     Chem: Any,
     anchor_maps: list[int],
     sector_stats: dict[int, dict[str, float]],
+    random_seed: int,
+    fragments: list[Any],
+    linkers: list[Any],
     drop_2d: bool = True,
 ) -> list[dict[str, Any]]:
     del plan
@@ -148,6 +149,7 @@ def _growth_requests(
     if connect_anchor_dummies:
         return _bridge_requests(
             linker_rankings=linker_rankings,
+            linkers=linkers,
             dummy_options=dummy_options,
             fragments_per_sector=fragments_per_sector,
             request_limit=request_limit,
@@ -155,6 +157,7 @@ def _growth_requests(
             linker_distance_tolerance=linker_distance_tolerance,
             linker_conformers=linker_conformers,
             Chem=Chem,
+            random_seed=random_seed,
             drop_2d=drop_2d,
         )
 
@@ -164,7 +167,7 @@ def _growth_requests(
     if drop_2d:
         for anchor_map, sectors in dummy_options:
             direction = _mean_direction([s["direction"] for s in sectors])
-            for fragment in _enumerate_fragments(fragment_rankings):
+            for fragment in _enumerate_fragments(fragments):
                 requests.append(
                     {
                         "mode": "single",
@@ -330,6 +333,7 @@ def _sector_normalized_score(raw_score: float, sector: dict[str, Any],
 
 def _bridge_requests(
     linker_rankings: dict[int, list[dict[str, Any]]],
+    linkers: list[Any],
     dummy_options: list[tuple[int, list[dict[str, Any]]]],
     fragments_per_sector: int,
     request_limit: int,
@@ -337,6 +341,7 @@ def _bridge_requests(
     linker_distance_tolerance: float,
     linker_conformers: int,
     Chem: Any,
+    random_seed: int,
     drop_2d: bool = True,
 ) -> list[dict[str, Any]]:
     requests: list[dict[str, Any]] = []
@@ -355,6 +360,7 @@ def _bridge_requests(
             for sector_b in sectors_b:
                 ranked_linkers = _rank_bridge_linkers(
                     linker_rankings=linker_rankings,
+                    linkers=linkers,
                     sector_a=sector_a,
                     sector_b=sector_b,
                     limit=fragments_per_sector,
@@ -364,6 +370,7 @@ def _bridge_requests(
                     linker_distance_tolerance=linker_distance_tolerance,
                     linker_conformers=linker_conformers,
                     Chem=Chem,
+                    random_seed=random_seed,
                     drop_2d=drop_2d,
                 )
                 for linker in ranked_linkers:
@@ -408,6 +415,7 @@ def _bridge_requests(
 
 def _rank_bridge_linkers(
     linker_rankings: dict[int, list[dict[str, Any]]],
+    linkers: list[Any],
     sector_a: dict[str, Any],
     sector_b: dict[str, Any],
     limit: int,
@@ -417,8 +425,42 @@ def _rank_bridge_linkers(
     linker_distance_tolerance: float,
     linker_conformers: int,
     Chem: Any,
+    random_seed: int,
     drop_2d: bool = True,
 ) -> list[dict[str, Any]]:
+    if drop_2d:
+        # Geometry-only: every linker is span-tested against the anchor gap and
+        # ranked by span penalty; the 2D vector match is dropped. Shuffle first
+        # so the request-limit cap samples a representative slice of the
+        # span-fitting linkers instead of favouring library order.
+        ranked: list[dict[str, Any]] = []
+        for linker in linkers:
+            geometry = _linker_geometry_score(
+                Chem=Chem,
+                linker=linker,
+                anchor_pose=anchor_pose,
+                map_a=map_a,
+                map_b=map_b,
+                tolerance=linker_distance_tolerance,
+                conformers=linker_conformers,
+            )
+            if geometry is None:
+                continue
+            ranked.append(
+                {
+                    "linker": linker,
+                    "linker_name": linker.name,
+                    "score": float(geometry["penalty"]),
+                    "linker_span": geometry["span"],
+                    "target_span": geometry["target"],
+                    "span_error": geometry["error"],
+                }
+            )
+        rng = random.Random(random_seed)
+        rng.shuffle(ranked)
+        ranked.sort(key=lambda item: item["score"])
+        return ranked
+
     by_name: dict[str, dict[str, Any]] = {}
     for ranked in linker_rankings.get(int(sector_a["sector_id"]), []):
         by_name[ranked["linker_name"]] = {
@@ -442,10 +484,7 @@ def _rank_bridge_linkers(
         )
         if geometry is None:
             continue
-        if drop_2d:
-            score = geometry["penalty"]
-        else:
-            score = 0.5 * (existing["score_a"] + ranked["score"]) + geometry["penalty"]
+        score = 0.5 * (existing["score_a"] + ranked["score"]) + geometry["penalty"]
         ranked_linkers.append(
             {
                 "linker": ranked["linker"],
@@ -457,8 +496,6 @@ def _rank_bridge_linkers(
             }
         )
     ranked_linkers.sort(key=lambda item: item["score"])
-    if drop_2d:
-        return ranked_linkers
     return ranked_linkers[: max(1, limit)]
 
 
@@ -469,6 +506,14 @@ def _ranked_fragments(
 ) -> list[dict[str, Any]]:
     ranked = fragment_rankings.get(int(sector_id), [])
     return ranked[: max(1, limit)]
+
+
+def _linker_n_heavy(Chem: Any, linker: Any) -> int:
+    """Heavy-atom count of a linker (dummies excluded)."""
+    mol = Chem.MolFromSmiles(linker.smiles)
+    if mol is None:
+        return 0
+    return sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() > 1)
 
 
 def _linker_geometry_score(
@@ -482,17 +527,19 @@ def _linker_geometry_score(
 ) -> dict[str, float] | None:
     if anchor_pose is None:
         return {"target": 0.0, "span": 0.0, "error": 0.0, "penalty": 0.0}
-    # The linker's attachment atoms bond to the anchor's connection atoms, so
-    # the relevant gap is the connection-to-connection distance, not the dummy
-    # exit-vector tips (which point in/out and bias the distance by ~a bond).
-    neighbor_coords = anchor_pose.get("dummy_neighbor_coords", {})
-    if map_a in neighbor_coords and map_b in neighbor_coords:
-        target = float(np.linalg.norm(neighbor_coords[map_a] - neighbor_coords[map_b]))
-    else:
-        dummy_coords = anchor_pose.get("dummy_coords", {})
-        if map_a not in dummy_coords or map_b not in dummy_coords:
-            return {"target": 0.0, "span": 0.0, "error": 0.0, "penalty": 0.0}
+    # The linker's attachment atoms replace the anchor dummies, so the gap the
+    # linker must span is the dummy-tip-to-dummy-tip distance. The connection
+    # atoms sit one bond length beyond the tips (inward/outward depending on
+    # the exit vectors) and bias the distance by ~a bond; using them as the
+    # target would let through linkers a full bond length too short.
+    dummy_coords = anchor_pose.get("dummy_coords", {})
+    if map_a in dummy_coords and map_b in dummy_coords:
         target = float(np.linalg.norm(dummy_coords[map_a] - dummy_coords[map_b]))
+    else:
+        neighbor_coords = anchor_pose.get("dummy_neighbor_coords", {})
+        if map_a not in neighbor_coords or map_b not in neighbor_coords:
+            return {"target": 0.0, "span": 0.0, "error": 0.0, "penalty": 0.0}
+        target = float(np.linalg.norm(neighbor_coords[map_a] - neighbor_coords[map_b]))
     spans = _sample_linker_spans(Chem, linker, conformers)
     if not spans:
         return None
@@ -532,8 +579,13 @@ def _sample_linker_spans(Chem: Any, linker: Any, conformers: int) -> list[float]
     RDLogger.DisableLog("rdApp.*")
     try:
         mol = Chem.AddHs(Chem.MolFromSmiles(linker.smiles))
-        dummy_a = _find_dummy(mol, 1).GetIdx()
-        dummy_b = _find_dummy(mol, 2).GetIdx()
+        # The linker bridges the anchor via its attachment atoms (the heavy
+        # neighbours of the dummies), which bond to the anchor's connection
+        # atoms after the dummies are stripped. Measure the attachment-to-
+        # attachment span, not the dummy-to-dummy span (which is ~1-1.4 Å
+        # longer and mis-states how far the linker can actually reach).
+        attach_a = _find_dummy(mol, 1).GetNeighbors()[0].GetIdx()
+        attach_b = _find_dummy(mol, 2).GetNeighbors()[0].GetIdx()
         conf_ids = AllChem.EmbedMultipleConfs(
             mol,
             numConfs=max(1, conformers),
@@ -543,7 +595,7 @@ def _sample_linker_spans(Chem: Any, linker: Any, conformers: int) -> list[float]
         spans = []
         for conf_id in conf_ids:
             conf = mol.GetConformer(conf_id)
-            span = conf.GetAtomPosition(dummy_a).Distance(conf.GetAtomPosition(dummy_b))
+            span = conf.GetAtomPosition(attach_a).Distance(conf.GetAtomPosition(attach_b))
             spans.append(float(span))
         cache[cache_key] = spans
         return spans
@@ -556,7 +608,7 @@ def _sample_linker_spans(Chem: Any, linker: Any, conformers: int) -> list[float]
 
 def _load_linker_span_cache(linker_library: str | Path) -> dict[tuple[str, int], list[float]]:
     """Load persisted linker span cache from disk if it exists."""
-    cache_path = Path(str(linker_library) + ".spans.json")
+    cache_path = Path(str(linker_library) + ".spans.v2.json")
     if not cache_path.exists():
         return {}
     try:
@@ -568,6 +620,6 @@ def _load_linker_span_cache(linker_library: str | Path) -> dict[tuple[str, int],
 
 def _save_linker_span_cache(linker_library: str | Path, cache: dict) -> None:
     """Persist linker span cache to disk."""
-    cache_path = Path(str(linker_library) + ".spans.json")
+    cache_path = Path(str(linker_library) + ".spans.v2.json")
     serializable = {f"{smi}||{conf}": spans for (smi, conf), spans in cache.items()}
     cache_path.write_text(json.dumps(serializable, ensure_ascii=False), encoding="utf-8")

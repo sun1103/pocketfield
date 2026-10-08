@@ -2,7 +2,7 @@
 
 Probe-based spherical interaction-energy fields for pocket-conditioned molecule generation. PocketField ranks growth sectors from a 3D chemical-probe field around a protein binding pocket, then enumerates fragments and linkers from mapped anchor dummy atoms and scores the resulting RDKit candidates.
 
-It is a deterministic, non-learned pipeline — an MVP of a CMB-like workflow. Fragment and linker choices are ranked by explicit coefficient-vector matching plus field/clash/solvation scoring.
+It is a deterministic, non-learned pipeline — an MVP of a CMB-like workflow. Candidates are ranked by 3D field/clash/solvation scoring; the 15-dim coefficient-vector match is an opt-in prefilter (`--no-drop-2d`) that is off by default.
 
 ---
 
@@ -95,7 +95,7 @@ python -m pocketfield.cli grow \
   --out-dir out/pocket_001/grow
 ```
 
-The default anchor is `C([*:1])([*:2])([*:3])[*:4]`. Dummy atoms mark growth sites. The generator attaches built-in probe-compatible fragments, embeds and optimizes 3D conformers with RDKit, aligns them toward ranked sectors, penalizes pocket clashes, and writes `candidates.sdf`, `candidates.json`, and the sector/fragment feature vectors.
+The default anchor is `C([*:1])([*:2])([*:3])[*:4]`. Dummy atoms mark growth sites. The generator attaches built-in probe-compatible fragments, embeds and optimizes 3D conformers with RDKit, aligns them toward ranked sectors, penalizes pocket clashes, and writes `candidates.sdf` and `candidates.json` (the sector/fragment feature vectors are written only under `--no-drop-2d`).
 
 ### 3. One-step design
 
@@ -166,6 +166,7 @@ Reports OBC-GBSA and (optionally) explicit TIP3P solvation energies for each mol
 --growth-depth 3
 --request-limit 5000
 --max-heavy-atoms 45   # optional hard cap; off by default (soft size penalty ranks)
+--max-linker-atoms 17  # bridge mode: drop linkers with more heavy atoms before 3D embed
 --diversity-threshold 0.5   # pre-step fragment-level ECFP4 diversity; 1.0 = off
 --max-clash-score 0.5
 --max-field-score 0.5
@@ -299,9 +300,9 @@ In bridge mode PocketField uses true two-dummy linkers, bonds anchor site `[*:1]
 
 When `--anchor-structure` is supplied, the two anchor components are held at their docked coordinates while the linker is fit between them. The anchor atoms are kept fixed during a constrained UFF minimization, so the linker's torsions relax to close the gap rather than the anchor moving off its docked pose. A candidate whose linker attachment atoms land farther than `--linker-fit-rmsd-tolerance` (default 3.0 Å) from their anchor dummy targets is rejected as `poor_linker_closure`; the residual is recorded in each candidate's `linker_fit_rmsd`.
 
-### Vector matching
+### Vector matching (`--no-drop-2d` only)
 
-PocketField computes a 15-dim coefficient vector for each sector and a matching feature vector for each fragment/linker:
+PocketField computes a 15-dim coefficient vector for each sector and a matching feature vector for each fragment/linker. These are **only computed and written under `--no-drop-2d`**; under the default `--drop-2d` the vector match is skipped entirely because it proved anti-predictive of the 3D field fit (see "2D vector-match prefilter (dropped)").
 
 ```text
 [0] hydrophobic       [1] hbond_donor   [2] hbond_acceptor
@@ -324,9 +325,9 @@ sector_match_score =
 
 Lower is better. The desolvation penalty is applied **outside** the dot product so a desolvation risk penalizes unsupported buried polar atoms rather than rewarding polar fragments.
 
-### Cross-attention re-ranking
+### Cross-attention re-ranking (`--no-drop-2d` only)
 
-When `--cross-attention-weight > 0`, fragment rankings are refined by multi-head cross-attention over nearby sector feature vectors — a fragment bound in one sub-pocket is influenced by what sits in neighbouring sub-pockets. There are no learned parameters.
+When `--cross-attention-weight > 0` **and `--no-drop-2d` is set**, fragment rankings are refined by multi-head cross-attention over nearby sector feature vectors — a fragment bound in one sub-pocket is influenced by what sits in neighbouring sub-pockets. There are no learned parameters. Cross-attention refines the same 2D fragment rankings that the default `--drop-2d` discards.
 
 | Mechanism | Role |
 |-----------|------|
@@ -353,7 +354,7 @@ clash_score = min(1.0, Σ overlap² / (n_heavy × 3.0 Å²))
 pf_score = 0.35 × field_score + 0.30 × clash_score + 0.15 × (n_heavy / 70)
 ```
 
-`grow` ranks candidates by `pf_score` alone. The sector-match score is used only to *select* which fragment fills each sector, not in the final candidate ranking.
+`grow` ranks candidates by `pf_score` alone. Under `--no-drop-2d`, the sector-match score selects which fragment fills each sector; under the default `--drop-2d` even that selection is skipped — every fragment is enumerated and only the 3D score decides.
 
 ### OBC-GBSA solvation
 
@@ -407,11 +408,11 @@ out/pocket_001/
 └── grow/                             # `grow` output (also written by `design`)
     ├── candidates.sdf                # ranked 3D molecules with score properties
     ├── candidates.json               # score table, fragments, sector ids, SMILES
-    ├── sector_coefficients.json      # per-sector 15-dim coefficient vectors
-    ├── fragment_features.json        # per-fragment 15-dim feature vectors
-    ├── linker_features.json          # per-linker 15-dim feature vectors (bridge mode only)
-    ├── dummy_sector_assignments.json # dummy map -> nearby sectors
-    ├── sector_stats.json             # per-sector score mean/std
+    ├── dummy_sector_assignments.json # dummy map -> nearby sectors (geometry + field score)
+    ├── sector_coefficients.json      # per-sector 15-dim coefficient vectors (--no-drop-2d only)
+    ├── fragment_features.json        # per-fragment 15-dim feature vectors (--no-drop-2d only)
+    ├── linker_features.json          # per-linker 15-dim feature vectors (bridge mode + --no-drop-2d only)
+    ├── sector_stats.json             # per-sector score mean/std (--no-drop-2d only)
     ├── reference_screening.json      # fragments vs reference-occupied sectors (only with --reference-ligand)
     └── reference_sector_coefficients.json  # 15-dim vectors for reference-occupied sectors (only with --reference-ligand)
 ```
@@ -448,6 +449,8 @@ Scores are normalised to `[0, 1]`, so to disable the field/clash filters set the
 ### 2D vector-match prefilter (dropped)
 
 `--drop-2d` (default on; `--no-drop-2d` restores the old path) removes the 15-dim vector-match score from candidate *selection*. The match was never part of the final ranking (`score = 0.35·field + 0.30·clash + 0.15·n_heavy/70`); it only pre-filtered which fragments/linkers got embedded. In both growth modes that prefilter was anti-predictive of the 3D field fit, so with it dropped `grow` enumerates every fragment (single mode) or every span-fitting linker (bridge mode — the geometric span check is feasibility, not chemistry, and is kept) and lets the 3D score rank the whole library. Pair/multi growth is skipped under `--drop-2d`, since enumerating all fragment combinations is intractable without a prefilter.
+
+Under `--drop-2d` the 2D feature vectors and per-sector rankings are not even computed or written — `sector_coefficients.json`, `fragment_features.json`, `linker_features.json`, and `sector_stats.json` are omitted. Only `dummy_sector_assignments.json` remains, carrying the sector geometry (direction) and field well-depth score straight from the build plan; the dummy-sector assignment still needs that geometry to seed the de-novo alignment direction, but the 15-dim chemistry vector itself is unused.
 
 ---
 

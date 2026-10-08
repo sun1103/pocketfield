@@ -209,3 +209,29 @@ def _count_bad_bonds(mol: Any, threshold: float = 2.5, conf_id: int = 0) -> int:
         if conf.GetAtomPosition(i).Distance(conf.GetAtomPosition(j)) > threshold:
             bad += 1
     return bad
+
+
+def _formed_bond_disallowed(
+    mol: Any,
+    disallowed_pairs: set[frozenset[int]] | None = None,
+) -> bool:
+    """True if any linker/fragment↔anchor junction bond is disallowed.
+
+    Junction bonds are those between an isotope-88 atom (anchor connection)
+    and an isotope-99 atom (linker/fragment attachment), tagged during
+    assembly. Default disallowed pairs are peroxide O–O and hydroxylamine
+    N–O, which are chemically unstable and should never be formed. Must be
+    called before :func:`_strip_isotopes` clears the isotope markers.
+    """
+    if disallowed_pairs is None:
+        disallowed_pairs = {frozenset((8, 8)), frozenset((7, 8))}
+    for bond in mol.GetBonds():
+        a, b = bond.GetBeginAtom(), bond.GetEndAtom()
+        za, zb = a.GetAtomicNum(), b.GetAtomicNum()
+        if za == 0 or zb == 0:
+            continue
+        iso = (a.GetIsotope(), b.GetIsotope())
+        if iso == (88, 99) or iso == (99, 88):
+            if frozenset((za, zb)) in disallowed_pairs:
+                return True
+    return False

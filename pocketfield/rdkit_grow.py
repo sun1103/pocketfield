@@ -29,6 +29,7 @@ from pocketfield.assembly import (
     _assemble_molecule,
     _axis_angle,
     _count_bad_bonds,
+    _formed_bond_disallowed,
     _strip_isotopes,
 )
 from pocketfield.features import (
@@ -45,16 +46,19 @@ from pocketfield.features import (
 )
 from pocketfield.geometry import (
     _anchor_coord_map,
+    _anchor_frozen_indices,
     _anchor_maps,
     _anchor_pose,
     _dummy_assignment_payload,
     _dummy_sector_assignments,
     _fit_to_anchor_pose,
     _linker_anchor_mapping,
+    _linker_attachment_coord_map,
     _reference_occupied_sectors,
 )
 from pocketfield.growth import (
     _growth_requests,
+    _linker_n_heavy,
     _load_linker_span_cache,
     _sample_linker_spans,
     _save_linker_span_cache,
@@ -93,6 +97,7 @@ def grow_candidates(
     fragment_library: str | Path | None,
     linker_library: str | Path | None,
     max_heavy_atoms: int | None,
+    max_linker_atoms: int | None,
     max_clash_score: float,
     max_field_score: float | None,
     sector_match_weight: float,
@@ -108,6 +113,7 @@ def grow_candidates(
     linker_fit_rmsd_tolerance: float = 3.0,
     diversity_threshold: float = 1.0,
     drop_2d: bool = True,
+    feature_log: str | Path | None = None,
 ) -> dict[str, Any]:
     try:
         from rdkit import Chem, Geometry
@@ -161,33 +167,64 @@ def grow_candidates(
     if connect_anchor_dummies:
         linkers = load_linkers(linker_library)
         _validate_linker_library(Chem, linkers)
+        if max_linker_atoms is not None:
+            linkers = [
+                linker
+                for linker in linkers
+                if _linker_n_heavy(Chem, linker) <= max_linker_atoms
+            ]
     else:
         linkers = []
-    sector_coefficients = _sector_coefficients(
-        plan=plan,
-        energies=energies,
-        shells=shells,
-        sector_ids=sector_ids,
-        probe_names=probe_names,
-        pocket_atoms=pocket_atoms,
-        center=center,
-    )
-    fragment_features = _fragment_features(Chem, fragments)
-    linker_features = _linker_features(Chem, linkers) if connect_anchor_dummies else {}
-    fragment_rankings, sector_stats = _rank_fragments_by_sector(sector_coefficients, fragment_features)
-    linker_rankings = (
-        _rank_linkers_by_sector(sector_coefficients, linker_features)
-        if connect_anchor_dummies
-        else {}
-    )
+    # Lightweight sector geometry straight from the build plan (id, direction,
+    # well-depth score). This is all the dummy-sector assignment needs; the full
+    # 15-dim vector + per-sector rankings + cross-attention are 2D match signals
+    # that proved anti-predictive of 3D fit, so under --drop-2d they are skipped.
+    sector_geometry = {
+        int(s["sector_id"]): {
+            "sector_id": int(s["sector_id"]),
+            "direction": s["direction"],
+            "score": s.get("score"),
+        }
+        for s in plan.get("single_sector_growing", [])
+    }
 
-    # ── Dummy-sector assignments (needed by cross-attention for co-occupancy) ──
+    compute_2d = not drop_2d
+    if compute_2d:
+        sector_coefficients = _sector_coefficients(
+            plan=plan,
+            energies=energies,
+            shells=shells,
+            sector_ids=sector_ids,
+            probe_names=probe_names,
+            pocket_atoms=pocket_atoms,
+            center=center,
+        )
+        fragment_features = _fragment_features(Chem, fragments)
+        linker_features = _linker_features(Chem, linkers) if connect_anchor_dummies else {}
+        fragment_rankings, sector_stats = _rank_fragments_by_sector(sector_coefficients, fragment_features)
+        linker_rankings = (
+            _rank_linkers_by_sector(sector_coefficients, linker_features)
+            if connect_anchor_dummies
+            else {}
+        )
+    else:
+        # Drop-2d: enumerate the whole library and let the 3D score rank, so the
+        # 2D feature extraction/ranking is skipped. Only reference screening
+        # (--reference-ligand) still needs fragment vectors.
+        sector_coefficients = {}
+        fragment_features = _fragment_features(Chem, fragments) if reference_ligand is not None else {}
+        linker_features = {}
+        fragment_rankings = {}
+        linker_rankings = {}
+        sector_stats = {}
+
+    # ── Dummy-sector assignments (geometry only; cross-attention needs co-occupancy) ──
     dummy_sectors = _dummy_sector_assignments(
         Chem=Chem,
         anchor_structure=anchor_structure,
         anchor_maps=anchor_maps,
         center=center,
-        sector_coefficients=sector_coefficients,
+        sector_coefficients=sector_geometry,
         sectors_per_dummy=sectors_per_dummy,
         angle_cutoff=dummy_angle_cutoff,
     )
@@ -205,7 +242,7 @@ def grow_candidates(
     # ── Cross-attention: fragment attends to nearby sector feature vectors ──
     # Restricted to assigned sectors only — unassigned sectors will never
     # host a fragment and would only add noise.
-    if cross_attention_weight > 0:
+    if compute_2d and cross_attention_weight > 0:
         if len(assigned_sids) > 1:
             ca_coeffs = {s: sector_coefficients[s] for s in assigned_sids}
             ca_rankings = {s: fragment_rankings[s] for s in assigned_sids}
@@ -221,15 +258,16 @@ def grow_candidates(
                 scores = [item["score"] for item in ranked]
                 arr = np.asarray(scores, dtype=np.float64)
                 sector_stats[sid] = {"mean": float(np.mean(arr)), "std": float(np.std(arr))}
-    write_json(out / "sector_coefficients.json", _vector_payload("sector_coefficients", sector_coefficients))
-    write_json(out / "fragment_features.json", _vector_payload("fragment_features", fragment_features))
-    if connect_anchor_dummies:
-        write_json(out / "linker_features.json", _vector_payload("linker_features", linker_features))
+    if compute_2d:
+        write_json(out / "sector_coefficients.json", _vector_payload("sector_coefficients", sector_coefficients))
+        write_json(out / "fragment_features.json", _vector_payload("fragment_features", fragment_features))
+        if connect_anchor_dummies:
+            write_json(out / "linker_features.json", _vector_payload("linker_features", linker_features))
+        write_json(out / "sector_stats.json", {
+            "schema": "pocketfield.sector_stats.v1",
+            "stats": {str(k): v for k, v in sector_stats.items()},
+        })
     write_json(out / "dummy_sector_assignments.json", _dummy_assignment_payload(dummy_sectors))
-    write_json(out / "sector_stats.json", {
-        "schema": "pocketfield.sector_stats.v1",
-        "stats": {str(k): v for k, v in sector_stats.items()},
-    })
 
     # ── Reference-occupancy screening ──
     # Screen fragments against the sectors the reference ligand (or its non-anchor
@@ -287,6 +325,8 @@ def grow_candidates(
         plan=plan,
         fragment_rankings=fragment_rankings,
         linker_rankings=linker_rankings,
+        fragments=fragments,
+        linkers=linkers,
         dummy_sectors=dummy_sectors,
         top_sectors=top_sectors,
         fragments_per_sector=fragments_per_sector,
@@ -300,11 +340,13 @@ def grow_candidates(
         Chem=Chem,
         anchor_maps=anchor_maps,
         sector_stats=sector_stats,
+        random_seed=random_seed,
         drop_2d=drop_2d,
     )
     candidates = []
     attempted = 0
     rejections: dict[str, int] = {}
+    feature_rows: list[dict[str, Any]] = []
     accepted_patterns: list[dict[int, Any]] = []
     fp_cache: dict[str, Any] = {}
     linker_ends_cache: dict[str, tuple[Any, Any]] = {}
@@ -356,6 +398,18 @@ def grow_candidates(
 
     for request_index, request in enumerate(requests):
         attempted += 1
+        feat_row: dict[str, Any] | None = None
+        if feature_log is not None and request.get("mode") == "bridge":
+            link = request["attachments"][0]["linker"]
+            geom = request.get("linker_geometry") or {}
+            feat_row = {
+                "linker_name": link.name,
+                "linker_smiles": link.smiles,
+                "target_span": geom.get("target_span"),
+                "linker_span": geom.get("linker_span"),
+                "span_error": geom.get("span_error"),
+            }
+            feat_row.update(_linker_2d_features(Chem, link.smiles))
         try:
             mol = _assemble_molecule(
                 Chem,
@@ -363,6 +417,9 @@ def grow_candidates(
                 request["attachments"],
                 connect_anchor_dummies=connect_anchor_dummies,
             )
+            if _formed_bond_disallowed(mol):
+                _record_rejection(rejections, "disallowed_bond")
+                continue
             if retro_validator is not None and not retro_validator.validate(mol):
                 _record_rejection(rejections, "retrosynthesis_filter")
                 continue
@@ -402,6 +459,12 @@ def grow_candidates(
                 coordMap, coordTranslation = _anchor_coord_map(
                     Chem, mol3d, anchor_smiles, anchor_structure,
                 )
+                if connect_anchor_dummies and len(coordMap) >= 2:
+                    coordMap.update(
+                        _linker_attachment_coord_map(
+                            Chem, mol3d, anchor_pose, coordTranslation
+                        )
+                    )
             else:
                 coordMap = {}
                 coordTranslation = (0.0, 0.0, 0.0)
@@ -413,17 +476,19 @@ def grow_candidates(
                 params.SetCoordMap(coordMap)
             conf_ids = AllChem.EmbedMultipleConfs(mol3d, max(1, conformers), params)
             if not conf_ids:
+                if feat_row is not None:
+                    feat_row.update({"outcome": "embedding_failed", "fit_rmsd": None})
+                    feature_rows.append(feat_row)
                 _record_rejection(rejections, "embedding_failed")
                 continue
             # Optimize each conformer, then translate from origin-centred back
             # to the SDF coordinate frame.
             cx, cy, cz = coordTranslation
             freeze_anchor = len(coordMap) >= 2
-            anchor_frozen_indices = [
-                atom.GetIdx()
-                for atom in mol3d.GetAtoms()
-                if atom.HasProp("pocketfield_anchor") and atom.GetAtomicNum() > 1
-            ] if freeze_anchor else []
+            anchor_frozen_indices = (
+                _anchor_frozen_indices(mol3d, relax_radius=1)
+                if freeze_anchor else []
+            )
             for conf_id in list(conf_ids):
                 try:
                     if freeze_anchor:
@@ -472,6 +537,9 @@ def grow_candidates(
                     best_conf_id = conf_id
                     best_score = conf_score
             if best_conf_id is None:
+                if feat_row is not None:
+                    feat_row.update({"outcome": "bad_bond_geometry", "fit_rmsd": None})
+                    feature_rows.append(feat_row)
                 _record_rejection(rejections, "bad_bond_geometry")
                 continue
             score = best_score
@@ -513,8 +581,14 @@ def grow_candidates(
                 and linker_fit_rmsd_tolerance is not None
                 and linker_fit_rmsd > linker_fit_rmsd_tolerance
             ):
+                if feat_row is not None:
+                    feat_row.update({"outcome": "poor_linker_closure", "fit_rmsd": linker_fit_rmsd})
+                    feature_rows.append(feat_row)
                 _record_rejection(rejections, "poor_linker_closure")
                 continue
+            if feat_row is not None:
+                feat_row.update({"outcome": "kept", "fit_rmsd": linker_fit_rmsd})
+                feature_rows.append(feat_row)
             _keep_single_conformer(Chem, mol3d, best_conf_id)
             sector_match_score = float(
                 np.mean([attachment["sector_fragment_score"] for attachment in request["attachments"]])
@@ -594,6 +668,7 @@ def grow_candidates(
         "rejections": rejections,
         "filters": {
             "max_heavy_atoms": max_heavy_atoms,
+            "max_linker_atoms": max_linker_atoms,
             "diversity_threshold": diversity_threshold,
             "max_clash_score": max_clash_score,
             "max_field_score": max_field_score,
@@ -611,9 +686,15 @@ def grow_candidates(
         "outputs": {
             "sdf": "candidates.sdf",
             "json": "candidates.json",
-            "sector_coefficients": "sector_coefficients.json",
-            "fragment_features": "fragment_features.json",
-            **({"linker_features": "linker_features.json"} if connect_anchor_dummies else {}),
+            **(
+                {
+                    "sector_coefficients": "sector_coefficients.json",
+                    "fragment_features": "fragment_features.json",
+                    **({"linker_features": "linker_features.json"} if connect_anchor_dummies else {}),
+                }
+                if compute_2d
+                else {}
+            ),
             "dummy_sector_assignments": "dummy_sector_assignments.json",
             **(
                 {
@@ -631,6 +712,13 @@ def grow_candidates(
     span_cache = getattr(_sample_linker_spans, "_cache", None)
     if linker_library is not None and span_cache:
         _save_linker_span_cache(linker_library, span_cache)
+
+    if feature_log is not None and feature_rows:
+        log_path = Path(feature_log)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "w", encoding="utf-8") as fh:
+            for row in feature_rows:
+                fh.write(json.dumps(row) + "\n")
 
     return result
 
@@ -659,6 +747,30 @@ def _load_retro_validator(rules_path: str | Path | None, script_path: str | Path
         ) from exc
 
 
+def _linker_2d_features(Chem: Any, smiles: str) -> dict[str, Any]:
+    """Cheap 2D descriptors of a linker (dummies stripped), for fail analysis."""
+    try:
+        from rdkit.Chem import Lipinski, rdMolDescriptors
+
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return {}
+        rw = Chem.RWMol(mol)
+        for idx in sorted(
+            [a.GetIdx() for a in rw.GetAtoms() if a.GetAtomicNum() == 0], reverse=True
+        ):
+            rw.RemoveAtom(idx)
+        core = rw.GetMol()
+        Chem.SanitizeMol(core)
+        return {
+            "n_heavy": sum(1 for a in core.GetAtoms() if a.GetAtomicNum() > 1),
+            "n_rotatable": int(Lipinski.NumRotatableBonds(core)),
+            "n_rings": int(rdMolDescriptors.CalcNumRings(core)),
+        }
+    except Exception:
+        return {}
+
+
 def _keep_single_conformer(Chem: Any, mol: Any, conf_id: int) -> None:
     """Drop all conformers except *conf_id*, re-homed as conformer 0."""
     conf = mol.GetConformer(conf_id)
@@ -672,11 +784,19 @@ def _keep_single_conformer(Chem: Any, mol: Any, conf_id: int) -> None:
 
 
 def _linker_fit_rmsd(mol: Any, anchor_pose: dict[str, Any] | None, conf_id: int = 0) -> float | None:
-    """RMSD (Å) of linker attachment atoms vs their target anchor dummy coords."""
+    """RMSD (Å) of linker attachment atoms vs their anchor connection atoms.
+
+    The linker's attachment atom bonds to the anchor's connection atom, so the
+    connection-atom position (``dummy_neighbor_coords``) is the correct
+    reference — a well-formed bond sits ~1.4 Å away. The dummy tip
+    (``dummy_coords``) is a further ~1.4 Å out along the exit vector and is the
+    wrong reference for closure.
+    """
     if anchor_pose is None:
         return None
+    neighbor_coords = anchor_pose.get("dummy_neighbor_coords", {})
     dummy_coords = anchor_pose.get("dummy_coords", {})
-    if not dummy_coords:
+    if not neighbor_coords and not dummy_coords:
         return None
     link_to_anchor = _linker_anchor_mapping(mol)
     conf = mol.GetConformer(conf_id)
@@ -684,10 +804,15 @@ def _linker_fit_rmsd(mol: Any, anchor_pose: dict[str, Any] | None, conf_id: int 
     for atom in mol.GetAtoms():
         if atom.HasProp("pocketfield_linker_map") and atom.GetAtomicNum() > 1:
             anchor_map = link_to_anchor.get(atom.GetIntProp("pocketfield_linker_map"))
-            if anchor_map is not None and anchor_map in dummy_coords:
-                p = conf.GetAtomPosition(atom.GetIdx())
-                target = dummy_coords[anchor_map]
-                errs.append(float(np.linalg.norm([p.x - target[0], p.y - target[1], p.z - target[2]])))
+            if anchor_map is None:
+                continue
+            target = neighbor_coords.get(anchor_map)
+            if target is None:
+                target = dummy_coords.get(anchor_map)
+            if target is None:
+                continue
+            p = conf.GetAtomPosition(atom.GetIdx())
+            errs.append(float(np.linalg.norm([p.x - target[0], p.y - target[1], p.z - target[2]])))
     if not errs:
         return None
     return float(np.sqrt(np.mean(np.square(errs))))
