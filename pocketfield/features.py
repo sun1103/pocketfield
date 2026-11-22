@@ -42,6 +42,16 @@ CHEMICAL_PROBE_KEYS = (
 POLAR_KEYS = ("hbond_donor", "hbond_acceptor", "positive", "negative")
 DESOLVATION_PENALTY_WEIGHT = 0.55
 
+# The sector/candidate similarity is restricted to chemistry dims that share a
+# mean the same way on both sides (pocket "wants X" vs molecule "has X"): more of
+# a well-supported feature is better on both. Size/depth/openness are NOT here —
+# on the pocket side they describe capacity/placement, not a demand for large
+# groups. Matching them symmetrically rewarded large fragments in open sectors,
+# which anti-predicted 3D field fit (size ρ≈+0.16 vs realized fit, small_size
+# ρ≈−0.21). They enter only as a one-sided overfill penalty below.
+MATCH_KEYS = CHEMICAL_PROBE_KEYS
+CAPACITY_WEIGHT = 0.5
+
 
 def _sector_coefficients(
     plan: dict[str, Any],
@@ -311,20 +321,16 @@ def _chemical_feature_vector(
         acceptor = _clip01(acceptor_count / 3.0)
         polarity = _clip01((donor_count + acceptor_count + positive + negative) / 4.0)
         size_coord = _clip01(heavy_atoms / 10.0)
+        small_size, medium_size, large_size = _size_partition(size_coord)
         steric_openness = size_coord
-        small_size = _size_membership(heavy_atoms, center=1.5, width=2.0)
-        medium_size = _size_membership(heavy_atoms, center=4.5, width=3.5)
-        large_size = _clip01((heavy_atoms - 4.0) / 8.0)
         depth = size_coord
     else:
         donor = _scale_coord(donor_count, norm_params, "donor")
         acceptor = _scale_coord(acceptor_count, norm_params, "acceptor")
         polarity = _scale_coord(donor_count + acceptor_count + positive + negative, norm_params, "polar")
         size_coord = _scale_coord(heavy_atoms, norm_params, "size")
+        small_size, medium_size, large_size = _size_partition(size_coord)
         steric_openness = size_coord
-        small_size = max(0.0, 1.0 - size_coord)
-        medium_size = _clip01(1.0 - abs(size_coord - 0.55) / 0.55)
-        large_size = size_coord
         depth = size_coord
 
     raw = {
@@ -374,19 +380,55 @@ def _add_candidate_desolvation_features(features: dict[str, float]) -> None:
     features["polar_desolvation_cost"] = _clip01(polar * (1.0 - 0.5 * hydrophobic))
 
 
+def _feature_dim(features: dict[str, float], vector: Any, key: str) -> float:
+    """Read a named dim, falling back to the ordered vector for old artifacts."""
+    if key in features:
+        return float(features[key])
+    try:
+        return float(np.asarray(vector)[VECTOR_KEYS.index(key)])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 0.0
+
+
 def _score_vector_match(sector: dict[str, Any], feature: dict[str, Any]) -> dict[str, float]:
-    sector_vector = np.asarray(sector["vector"], dtype=np.float64)
-    candidate_vector = np.asarray(feature["vector"], dtype=np.float64)
-    dot = float(np.dot(sector_vector, candidate_vector))
-    mismatch = float(np.linalg.norm(sector_vector - candidate_vector))
-    vector_match_score = -dot + 0.35 * mismatch
-    desolvation_penalty = _desolvation_penalty(sector["features"], feature["features"])
+    """Score a candidate against a sector (LOWER = better match).
+
+    Only chemistry dims are matched (``MATCH_KEYS``): the pocket well strength
+    and the molecule's feature share a direction, so alignment is meaningful.
+    The similarity is **cosine**, not a raw dot product: a raw dot grows with the
+    number of features on the candidate, so feature-rich/large fragments scored
+    "better" while ``pf_score`` penalises heavy atoms (its ``0.15·n_heavy/70``
+    term). That magnitude bias was the residual anti-prediction — cosine measures
+    composition *direction* and is invariant to how much of it there is.
+
+    Size is a *capacity* relation, not a demand — a small fragment fits anywhere,
+    so a candidate is penalised only when it is bulkier than the sector's open
+    room (one-sided ``overfill``), never for being too small.
+    """
+    sector_features = sector["features"]
+    candidate_features = feature["features"]
+    sector_vector = sector.get("vector")
+    candidate_vector = feature.get("vector")
+    sector_chem = np.asarray([_feature_dim(sector_features, sector_vector, key) for key in MATCH_KEYS], dtype=np.float64)
+    candidate_chem = np.asarray([_feature_dim(candidate_features, candidate_vector, key) for key in MATCH_KEYS], dtype=np.float64)
+    dot = float(np.dot(sector_chem, candidate_chem))
+    denom = float(np.linalg.norm(sector_chem) * np.linalg.norm(candidate_chem))
+    cosine = dot / denom if denom > 1e-9 else 0.0
+    overfill = max(
+        0.0,
+        _feature_dim(candidate_features, candidate_vector, "large_size")
+        - _feature_dim(sector_features, sector_vector, "steric_openness"),
+    )
+    vector_match_score = -cosine + CAPACITY_WEIGHT * overfill
+    desolvation_penalty = _desolvation_penalty(sector_features, candidate_features)
     return {
         "score": float(vector_match_score + desolvation_penalty),
         "vector_match_score": float(vector_match_score),
         "desolvation_penalty": float(desolvation_penalty),
+        "cosine": cosine,
         "dot": dot,
-        "mismatch": mismatch,
+        "mismatch": float(np.linalg.norm(sector_chem - candidate_chem)),
+        "overfill": float(overfill),
     }
 
 
@@ -498,8 +540,18 @@ def _sector_openness(
     return _clip01((nearest - 1.0) / 5.0)
 
 
-def _size_membership(value: float, center: float, width: float) -> float:
-    return _clip01(1.0 - abs(value - center) / max(width, 1e-8))
+def _size_partition(size_coord: float) -> tuple[float, float, float]:
+    """Soft three-bin size partition (small, medium, large), each in [0, 1].
+
+    Previously ``small_size = 1 - size_coord`` and ``medium/large/depth/steric``
+    all tracked ``size_coord`` directly, so four of fifteen matched dims were the
+    same scalar (ρ = ±1.0). A genuine partition lets size be read as a category
+    rather than counted repeatedly.
+    """
+    small = _clip01(1.0 - size_coord / 0.4)
+    large = _clip01((size_coord - 0.6) / 0.4)
+    medium = _clip01(1.0 - abs(size_coord - 0.5) / 0.35)
+    return small, medium, large
 
 
 def _clip01(value: float) -> float:

@@ -11,8 +11,17 @@ def compute_field(
     points: np.ndarray,
     probes: list[Probe],
     dielectric: float = 20.0,
+    vdw_cap: float = 20.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return energies and Cartesian energy gradients for probes/shells/samples."""
+    """Return energies and Cartesian energy gradients for probes/shells/samples.
+
+    ``vdw_cap`` clips the per-pair Lennard-Jones repulsion at +``vdw_cap``
+    kcal/mol (with a zero gradient in the capped region). The raw 12-6 wall
+    reaches ~10^7 kcal/mol for grid points inside a pocket atom; the cap only
+    bounds that region — it does not touch the attractive well or dipole /
+    H-bond terms, and leaves the 50 kcal/mol field-score normalisation
+    unchanged. Set ``vdw_cap <= 0`` to disable (hard wall).
+    """
     atom_coords = np.vstack([atom.coord for atom in pocket_atoms])
     atom_radii = np.array([atom.radius for atom in pocket_atoms], dtype=np.float64)
     atom_eps = np.array([atom.epsilon for atom in pocket_atoms], dtype=np.float64)
@@ -39,6 +48,7 @@ def compute_field(
             atom_hydrophobic,
             probe,
             dielectric,
+            vdw_cap,
         )
         energies[probe_index] = energy
         gradients[probe_index] = gradient
@@ -61,6 +71,7 @@ def _probe_energy_gradient(
     atom_hydrophobic: np.ndarray,
     probe: Probe,
     dielectric: float,
+    vdw_cap: float = 20.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     energy = np.zeros(points.shape[0], dtype=np.float64)
     gradient = np.zeros((points.shape[0], 3), dtype=np.float64)
@@ -82,6 +93,10 @@ def _probe_energy_gradient(
 
         lj_energy = epsilon[None, :] * (ratio12 - 2.0 * ratio6)
         d_lj_dr = epsilon[None, :] * (-12.0 * ratio12 / safe_dist + 12.0 * ratio6 / safe_dist)
+        if vdw_cap > 0.0:
+            capped = lj_energy > vdw_cap
+            lj_energy = np.where(capped, vdw_cap, lj_energy)
+            d_lj_dr = np.where(capped, 0.0, d_lj_dr)
 
         total_pair_energy = lj_energy
         total_d_dr = d_lj_dr

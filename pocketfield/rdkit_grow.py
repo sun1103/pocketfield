@@ -45,13 +45,14 @@ from pocketfield.features import (
     _vector_payload,
 )
 from pocketfield.geometry import (
+    _all_sector_geometry,
     _anchor_coord_map,
     _anchor_frozen_indices,
     _anchor_maps,
     _anchor_pose,
     _dummy_assignment_payload,
     _dummy_sector_assignments,
-    _fit_to_anchor_pose,
+    _fit_to_coord_map,
     _linker_anchor_mapping,
     _linker_attachment_coord_map,
     _reference_occupied_sectors,
@@ -99,6 +100,7 @@ def grow_candidates(
     max_heavy_atoms: int | None,
     max_linker_atoms: int | None,
     max_clash_score: float,
+    max_clash_atom: float,
     max_field_score: float | None,
     sector_match_weight: float,
     retro_rules: str | Path | None,
@@ -108,11 +110,14 @@ def grow_candidates(
     cross_attention_weight: float = 0.0,
     reference_ligand: str | Path | None = None,
     conformers: int = 10,
+    size_prior: float = 0.05,
     pose_refine: bool = False,
     pose_refine_iters: int = 60,
     linker_fit_rmsd_tolerance: float = 3.0,
     diversity_threshold: float = 1.0,
     drop_2d: bool = True,
+    reachable_sectors: bool = False,
+    reachable_angle: float = 30.0,
     feature_log: str | Path | None = None,
 ) -> dict[str, Any]:
     try:
@@ -219,14 +224,22 @@ def grow_candidates(
         sector_stats = {}
 
     # ── Dummy-sector assignments (geometry only; cross-attention needs co-occupancy) ──
+    if reachable_sectors:
+        # Consider every sector within a tight cone of each dummy's exit vector,
+        # ranked by field well-depth — not just the plan's top-N sectors.
+        assignment_geometry = _all_sector_geometry(energies, sector_ids, sector_centers)
+        assignment_angle = reachable_angle
+    else:
+        assignment_geometry = sector_geometry
+        assignment_angle = dummy_angle_cutoff
     dummy_sectors = _dummy_sector_assignments(
         Chem=Chem,
         anchor_structure=anchor_structure,
         anchor_maps=anchor_maps,
         center=center,
-        sector_coefficients=sector_geometry,
+        sector_coefficients=assignment_geometry,
         sectors_per_dummy=sectors_per_dummy,
-        angle_cutoff=dummy_angle_cutoff,
+        angle_cutoff=assignment_angle,
     )
     # Build co-assignment map and collect assigned sector IDs.
     # Only sectors assigned to at least one dummy host fragments;
@@ -238,6 +251,21 @@ def grow_candidates(
         assigned_sids.update(sids)
         for sid in sids:
             co_assignment.setdefault(sid, set()).update(sids)
+
+    # Reachable sectors may fall outside the plan's top-N, which are the only
+    # ones _sector_coefficients built 2D vectors for. Rebuild over the union so
+    # every assigned sector has a consistently normalised vector for matching.
+    if compute_2d and reachable_sectors:
+        union_sids = sorted(set(int(s["sector_id"]) for s in plan.get("single_sector_growing", [])) | assigned_sids)
+        sector_coefficients = _reference_sector_coefficients(
+            union_sids, sector_centers, energies, shells, sector_ids, probe_names, pocket_atoms, center,
+        )
+        fragment_rankings, sector_stats = _rank_fragments_by_sector(sector_coefficients, fragment_features)
+        linker_rankings = (
+            _rank_linkers_by_sector(sector_coefficients, linker_features)
+            if connect_anchor_dummies
+            else {}
+        )
 
     # ── Cross-attention: fragment attends to nearby sector feature vectors ──
     # Restricted to assigned sectors only — unassigned sectors will never
@@ -455,6 +483,21 @@ def grow_candidates(
                 accepted_patterns.append(pattern)
 
             mol3d = Chem.AddHs(mol)
+            # In anchored growth the docked anchor pose is identical across
+            # candidates, so only the newly grown atoms are candidate-
+            # discriminative. Score field fit and clash over those atoms
+            # alone; averaging in the constant anchor would mostly measure
+            # the anchor and dilute the part being designed. De-novo scores
+            # all atoms (the whole molecule moves).
+            grown_indices = None
+            if anchor_pose is not None:
+                grown_indices = [
+                    a.GetIdx()
+                    for a in mol3d.GetAtoms()
+                    if a.GetAtomicNum() > 1 and a.HasProp("pocketfield_fragment")
+                ]
+                if not grown_indices:
+                    grown_indices = None
             if anchor_pose is not None:
                 coordMap, coordTranslation = _anchor_coord_map(
                     Chem, mol3d, anchor_smiles, anchor_structure,
@@ -514,10 +557,10 @@ def grow_candidates(
                 if _count_bad_bonds(mol3d, conf_id=conf_id) > max(3, mol.GetNumHeavyAtoms() // 10):
                     continue
                 if anchor_pose is not None:
-                    # Only run Kabsch when we did NOT already transfer coordinates
-                    # via coordMap+translation (which leaves the molecule correctly placed).
-                    if len(coordMap) < 2:
-                        _fit_to_anchor_pose(mol3d, anchor_pose, conf_id=conf_id)
+                    # coordMap is a soft bias: embedding reproduces the docked
+                    # pose only to ~5 A. Rigidly re-register onto the SDF anchor
+                    # pose using the coordMap's true atom correspondence.
+                    _fit_to_coord_map(mol3d, coordMap, coordTranslation, conf_id=conf_id)
                 else:
                     _align_candidate_to_field(mol3d, center, request["direction"], conf_id=conf_id)
                 conf_score = _score_candidate(
@@ -531,6 +574,9 @@ def grow_candidates(
                     field_mins,
                     field_ranges,
                     conf_id=conf_id,
+                    clash_atom_indices=grown_indices,
+                    field_atom_indices=grown_indices,
+                    size_prior=size_prior,
                 )
                 scored.append(conf_score["score"])
                 if best_score is None or conf_score["score"] < best_score["score"]:
@@ -556,6 +602,7 @@ def grow_candidates(
                     field_ranges,
                     conf_id=best_conf_id,
                     iters=pose_refine_iters,
+                    size_prior=size_prior,
                 )
                 score = _score_candidate(
                     mol3d,
@@ -568,9 +615,15 @@ def grow_candidates(
                     field_mins,
                     field_ranges,
                     conf_id=best_conf_id,
+                    clash_atom_indices=grown_indices,
+                    field_atom_indices=grown_indices,
+                    size_prior=size_prior,
                 )
             if score["clash_score"] > max_clash_score:
                 _record_rejection(rejections, "clash_filter")
+                continue
+            if score["clash_max_atom"] > max_clash_atom:
+                _record_rejection(rejections, "clash_atom_filter")
                 continue
             if max_field_score is not None and score["field_score"] > max_field_score:
                 _record_rejection(rejections, "field_filter")
@@ -623,7 +676,11 @@ def grow_candidates(
                 "attachment_maps": [attachment["map"] for attachment in request["attachments"]],
                 "mode": request["mode"],
                 "field_score": score["field_score"],
+                "field_score_whole": score.get("field_score_whole", score["field_score"]),
+                "field_score_grown": score.get("field_score_grown"),
                 "clash_score": score["clash_score"],
+                "clash_score_raw": score.get("clash_score_raw", 0.0),
+                "clash_max_atom": score.get("clash_max_atom", 0.0),
                 "clash_score_bb": score.get("clash_score_bb", 0.0),
                 "clash_score_sc": score.get("clash_score_sc", 0.0),
                 "raw_score": score["score"],
@@ -671,7 +728,9 @@ def grow_candidates(
             "max_linker_atoms": max_linker_atoms,
             "diversity_threshold": diversity_threshold,
             "max_clash_score": max_clash_score,
+            "max_clash_atom": max_clash_atom,
             "max_field_score": max_field_score,
+            "size_prior": size_prior,
             "sector_match_weight": sector_match_weight,
             "sectors_per_dummy": sectors_per_dummy,
             "dummy_angle_cutoff": dummy_angle_cutoff,
@@ -883,6 +942,7 @@ def _refine_pose(
     field_ranges: np.ndarray,
     conf_id: int = 0,
     iters: int = 60,
+    size_prior: float = 0.05,
 ) -> None:
     """Deterministic rigid-body (6-DOF) pose refinement for the de-novo case.
 
@@ -910,6 +970,7 @@ def _refine_pose(
         return _score_candidate(
             mol, center, shells, directions, energies, probe_names,
             pocket_atoms, field_mins, field_ranges, conf_id=conf_id,
+            size_prior=size_prior,
         )["score"]
 
     step = np.array([1.0, 1.0, 1.0, 0.3, 0.3, 0.3], dtype=np.float64)

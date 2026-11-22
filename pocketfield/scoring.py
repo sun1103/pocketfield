@@ -1,8 +1,12 @@
 """Candidate scoring against the pocket field.
 
 Scores a 3D candidate molecule by its interaction-energy fit to the field
-plus a steric clash term, normalised to [0, 1] (lower is better). Also holds
-the atom-type probe/radius tables used for field evaluation.
+plus a steric clash term (lower is better). The field and clash components
+are normalised to [0, 1]; the final score is their weighted sum plus a mild
+heavy-atom penalty (weights sum to 0.70). In anchored growth the field term
+is averaged over the grown atoms only, since the docked anchor is constant
+across candidates. Also holds the atom-type probe/radius tables used for
+field evaluation.
 """
 
 from __future__ import annotations
@@ -23,6 +27,16 @@ LIGAND_RADII = {
     35: 1.85,
     53: 1.98,
 }
+
+# Scale for the heavy-atom prior: a molecule with this many heavy atoms
+# contributes its full `size_prior` weight. This is only a reference, not a
+# cap — larger molecules exceed `size_prior`, and the effective per-atom
+# strength is `size_prior / SIZE_REFERENCE_HEAVY_ATOMS`. The 0.05 default was
+# calibrated on single-arm growth candidates (37-54 heavy atoms, where the
+# prior contributes 0.026-0.039). A ~70-heavy-atom linker contributes ~40%
+# more at the same setting, so use about 0.034 there to match the calibrated
+# absolute strength.
+SIZE_REFERENCE_HEAVY_ATOMS = 70.0
 
 PROBE_BY_ATOM = {
     6: ["hydrophobic", "aromatic"],
@@ -47,30 +61,60 @@ def _score_candidate(
     pocket_atoms: list[dict[str, Any]],
     field_mins: np.ndarray,
     field_ranges: np.ndarray,
-    clash_cap: float = 3.0,
+    clash_cap: float = 0.5,
     conf_id: int = 0,
-) -> dict[str, float]:
+    clash_atom_indices: Any = None,
+    clash_top_k: int = 3,
+    field_atom_indices: Any = None,
+    size_prior: float = 0.05,
+) -> dict[str, float | None]:
     """Score a candidate molecule against the pocket field.
 
-    All scores are normalised to [0, 1] where 0 = best.
+    Most components are normalised to [0, 1] where 0 = best; the final score
+    is a weighted sum with weights 0.35 + 0.30 + 0.05 = 0.70.
 
     Field score
     -----------
     Per-atom field energy normalised to [0, 1] using a fixed 50 kcal/mol cap
     above the per-(probe, shell) minimum:  norm = (raw - min) / 50, clipped.
     The cap avoids compression by the VDW repulsive wall (~10^6 kcal/mol).
-    field_score = mean(norm) across heavy atoms.
+    field_score = mean(norm) across ``field_atom_indices`` when given, else
+    across all heavy atoms. In anchored growth the docked anchor is identical
+    across candidates, so averaging over the whole molecule mostly measures
+    the constant anchor and dilutes the part being designed; the caller passes
+    the grown atom indices instead. The whole-molecule mean is still returned
+    as ``field_score_whole`` for diagnostics. De-novo has no fixed anchor (the
+    whole molecule moves), so field_atom_indices stays ``None``.
 
     Clash score
     -----------
-    Steric overlap² between ligand and pocket atoms. Backbone atoms (N, CA,
-    C, O) get full penalty; sidechain atoms get 0.3× weight since they can
-    yield. Normalised per heavy atom with a clash_cap (Å²) that saturates
-    at 1.0.
+    Per-atom steric severity c_i = max over pocket atoms of w * overlap²,
+    overlap = r_pocket + r_ligand - 0.45 - d (Å); backbone w = 1, sidechain
+    w = 0.3 (sidechains yield). The molecular clash term C is the mean of the
+    clash_top_k largest c_i — a fixed-count top-k mean so a single severe
+    penetration cannot be diluted away by a large, otherwise-clean molecule.
+    clash_score = C / (C + clash_cap): monotone, bounded in [0, 1), never
+    hard-clipped. clash_max_atom (the single worst atom severity) is returned
+    separately for a hard per-atom rejection gate.
+
+    Only atoms in ``clash_atom_indices`` contribute to clash (default: all
+    heavy atoms). In anchored growth the docked anchor pose is constant, so
+    its clash is not candidate-discriminative; the caller passes the grown
+    atom indices instead.
 
     Final score
     -----------
-    score = 0.35 * field_score + 0.30 * clash_score + 0.15 * (n_heavy / 70)
+    score = (
+        0.35 * field_score
+        + 0.30 * clash_score
+        + size_prior * (n_heavy / SIZE_REFERENCE_HEAVY_ATOMS)
+    )
+
+    ``size_prior`` defaults to 0.05: a mild compactness preference, small next
+    to the field and clash terms so size does not drive the ranking. That
+    default was calibrated on 37-54 heavy-atom single-arm growth; for
+    ~70-heavy-atom linker designs the term is ~40% larger in absolute terms,
+    so lower it to about 0.034 to keep the same strength.
 
     Sector match is computed separately (z-scored then sigmoid-normalised)
     and used for fragment selection, but NOT included in the final score
@@ -79,14 +123,27 @@ def _score_candidate(
     Parameters
     ----------
     clash_cap : float
-        Per-heavy-atom clash Å² that saturates the clash score at 1.0.
+        Severity C (Å²) at which the normalised clash score reaches 0.5.
+    clash_atom_indices : iterable of int, optional
+        Atom indices eligible for the clash term. ``None`` uses all heavy atoms.
+    clash_top_k : int
+        Number of worst per-atom severities averaged into C.
+    field_atom_indices : iterable of int, optional
+        Atom indices whose field norms are averaged into ``field_score``.
+        ``None`` averages all heavy atoms.
+    size_prior : float
+        Weight of the heavy-atom penalty ``n_heavy / SIZE_REFERENCE_HEAVY_ATOMS``
+        in the final score (see the module comment on calibrated strength).
     """
     BACKBONE_NAMES = {'N', 'CA', 'C', 'O', 'H', 'HA', 'OXT'}
+    sidechain_flex = 0.3
     conf = mol.GetConformer(conf_id)
     probe_index = {name: index for index, name in enumerate(probe_names)}
     field_terms = []
-    clash_score = 0.0  # backbone-weighted (full penalty)
-    clash_sc = 0.0     # sidechain-weighted (reduced penalty)
+    field_subset_terms = []
+    severities: list[float] = []
+    clash_bb = 0.0
+    clash_sc = 0.0
 
     pocket_coords = np.asarray([atom["coord"] for atom in pocket_atoms], dtype=np.float64)
     pocket_radii = np.asarray([atom.get("radius", 1.7) for atom in pocket_atoms], dtype=np.float64)
@@ -94,6 +151,9 @@ def _score_candidate(
         [atom.get("name", "X") in BACKBONE_NAMES for atom in pocket_atoms],
         dtype=bool,
     )
+    pocket_weight = np.where(is_backbone, 1.0, sidechain_flex)
+    clash_set = None if clash_atom_indices is None else {int(i) for i in clash_atom_indices}
+    field_set = None if field_atom_indices is None else {int(i) for i in field_atom_indices}
     n_heavy = 0
 
     for atom in mol.GetAtoms():
@@ -123,29 +183,46 @@ def _score_candidate(
             norm = (raw - field_mins[pidx, shell_idx]) / field_ranges[pidx, shell_idx]
             norm = max(0.0, min(1.0, float(norm)))  # clip for safety
             field_terms.append(norm)
+            if field_set is not None and idx in field_set:
+                field_subset_terms.append(norm)
 
-        if len(pocket_coords):
+        if len(pocket_coords) and (clash_set is None or idx in clash_set):
             ligand_radius = LIGAND_RADII.get(atom.GetAtomicNum(), 1.70)
             distances = np.linalg.norm(pocket_coords - pos[None, :], axis=1)
             overlap2 = np.maximum(0.0, pocket_radii + ligand_radius - 0.45 - distances) ** 2
-            clash_score += float(np.sum(overlap2[is_backbone]))
+            clash_bb += float(np.sum(overlap2[is_backbone]))
             clash_sc += float(np.sum(overlap2[~is_backbone]))
+            severities.append(float(np.max(pocket_weight * overlap2)))
 
-    field_score = float(np.mean(field_terms)) if field_terms else 0.0
-    # Clash: backbone gets full penalty, sidechain gets reduced (0.3×).
-    # Per-atom overlap² capped at clash_cap Å² per heavy atom.
-    sidechain_flex = 0.3
-    clash_combined = clash_score + sidechain_flex * clash_sc
-    clash_norm = min(1.0, clash_combined / max(1, n_heavy) / clash_cap) if n_heavy > 0 else 0.0
-    # Heavy-atom penalty: fraction of max allowed.
-    heavy_penalty = n_heavy / 70.0  # 70 heavy atoms → 1.0
+    field_whole = float(np.mean(field_terms)) if field_terms else 0.0
+    if field_set is not None and field_subset_terms:
+        field_grown: float | None = float(np.mean(field_subset_terms))
+        field_score = field_grown
+    else:
+        field_grown = None
+        field_score = field_whole
+    if severities:
+        ordered = np.sort(np.asarray(severities, dtype=np.float64))[::-1]
+        k = max(1, min(int(clash_top_k), ordered.size))
+        clash_raw = float(ordered[:k].mean())
+        clash_max_atom = float(ordered[0])
+    else:
+        clash_raw = 0.0
+        clash_max_atom = 0.0
+    clash_norm = clash_raw / (clash_raw + clash_cap) if clash_raw > 0.0 else 0.0
+    # Size prior scale (see SIZE_REFERENCE_HEAVY_ATOMS): not a cap.
+    heavy_penalty = n_heavy / SIZE_REFERENCE_HEAVY_ATOMS
 
-    score = 0.35 * field_score + 0.30 * clash_norm + 0.15 * heavy_penalty
+    score = 0.35 * field_score + 0.30 * clash_norm + size_prior * heavy_penalty
     return {
         "field_score": field_score,
+        "field_score_whole": field_whole,
+        "field_score_grown": field_grown,
+        "size_prior": size_prior,
         "clash_score": clash_norm,
-        "clash_score_raw": clash_combined,
-        "clash_score_bb": clash_score,
+        "clash_score_raw": clash_raw,
+        "clash_max_atom": clash_max_atom,
+        "clash_score_bb": clash_bb,
         "clash_score_sc": clash_sc,
         "score": score,
     }

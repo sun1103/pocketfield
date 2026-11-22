@@ -62,6 +62,7 @@ def build(args: argparse.Namespace) -> None:
         points=points,
         probes=probes,
         dielectric=args.dielectric,
+        vdw_cap=args.vdw_cap,
     )
 
     probe_names = [probe.name for probe in probes]
@@ -116,6 +117,7 @@ def build(args: argparse.Namespace) -> None:
             "samples": args.samples,
             "sectors": args.sectors,
             "dielectric": args.dielectric,
+            "vdw_cap": args.vdw_cap,
             "probes": [probe.to_json() for probe in probes],
             "pocket_atom_count": len(pocket_atoms),
             "pocket_atoms": [atom.to_json() for atom in pocket_atoms],
@@ -156,7 +158,9 @@ def grow(args: argparse.Namespace) -> None:
         max_heavy_atoms=args.max_heavy_atoms,
         max_linker_atoms=args.max_linker_atoms,
         max_clash_score=args.max_clash_score,
+        max_clash_atom=args.max_clash_atom,
         max_field_score=args.max_field_score,
+        size_prior=args.size_prior,
         sector_match_weight=args.sector_match_weight,
         retro_rules=args.retro_rules,
         retro_script=args.retro_script,
@@ -169,6 +173,8 @@ def grow(args: argparse.Namespace) -> None:
         linker_fit_rmsd_tolerance=args.linker_fit_rmsd_tolerance,
         diversity_threshold=args.diversity_threshold,
         drop_2d=args.drop_2d,
+        reachable_sectors=args.reachable_sectors,
+        reachable_angle=args.reachable_angle,
     )
     out_dir = Path(args.out_dir)
     print(f"Wrote {out_dir / 'candidates.sdf'}")
@@ -190,6 +196,7 @@ def design(args: argparse.Namespace) -> None:
             sectors=args.sectors,
             pocket_radius=args.pocket_radius,
             dielectric=args.dielectric,
+            vdw_cap=args.vdw_cap,
             probes=args.probes,
             include_hetatm=args.include_hetatm,
             top_k=args.top_k,
@@ -222,7 +229,9 @@ def design(args: argparse.Namespace) -> None:
             max_heavy_atoms=args.max_heavy_atoms,
             max_linker_atoms=args.max_linker_atoms,
             max_clash_score=args.max_clash_score,
+            max_clash_atom=args.max_clash_atom,
             max_field_score=args.max_field_score,
+            size_prior=args.size_prior,
             sector_match_weight=args.sector_match_weight,
             retro_rules=args.retro_rules,
             retro_script=args.retro_script,
@@ -235,6 +244,8 @@ def design(args: argparse.Namespace) -> None:
             linker_fit_rmsd_tolerance=args.linker_fit_rmsd_tolerance,
             diversity_threshold=args.diversity_threshold,
             drop_2d=args.drop_2d,
+            reachable_sectors=args.reachable_sectors,
+            reachable_angle=args.reachable_angle,
         )
     )
 
@@ -598,6 +609,14 @@ def _add_build_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--pocket-radius", type=float, default=8.0, help="Pocket atom cutoff radius.")
     parser.add_argument("--dielectric", type=float, default=20.0, help="Effective dielectric.")
     parser.add_argument(
+        "--vdw-cap",
+        type=float,
+        default=20.0,
+        help="Cap per-pair Lennard-Jones repulsion at +N kcal/mol (zero gradient in "
+        "the capped region). Bounds the raw 12-6 wall without changing the attractive "
+        "well or the field score. 0 disables (hard wall).",
+    )
+    parser.add_argument(
         "--probes",
         default="hydrophobic,hbond_donor,hbond_acceptor,positive,negative",
         help="Comma-separated probe names.",
@@ -771,13 +790,32 @@ def _add_grow_arguments(parser: argparse.ArgumentParser, include_inputs: bool = 
         "--max-clash-score",
         type=float,
         default=0.5,
-        help="Reject candidates above this normalised clash score [0-1].",
+        help="Reject candidates whose soft clash score exceeds this [0-1). "
+        "The score is C/(C+0.5) of the top-3 per-atom overlap severities; "
+        "0.5 corresponds to C = 0.5 A^2.",
+    )
+    parser.add_argument(
+        "--max-clash-atom",
+        type=float,
+        default=1.0,
+        help="Hard per-atom rejection: reject if any single clash-eligible atom "
+        "has overlap severity (weighted overlap^2, A^2) above this. Catches "
+        "one-atom crashes that a molecule-wide average would hide.",
     )
     parser.add_argument(
         "--max-field-score",
         type=float,
         default=0.5,
-        help="Reject candidates with normalised field_score above this threshold [0-1].",
+        help="Reject candidates with normalised field_score above this threshold [0-1]. "
+        "In anchored growth field_score is averaged over the grown atoms only; "
+        "de-novo averages the whole molecule.",
+    )
+    parser.add_argument(
+        "--size-prior",
+        type=float,
+        default=0.05,
+        help="Weight of the heavy-atom penalty n_heavy/70 in the final score. "
+        "Small keeps size from driving the ranking; 0 disables it.",
     )
     parser.add_argument(
         "--sector-match-weight",
@@ -817,6 +855,21 @@ def _add_grow_arguments(parser: argparse.ArgumentParser, include_inputs: bool = 
         "is held at its docked pose while the linker's torsions relax via a "
         "constrained UFF minimization; a value above this tolerance means the "
         "linker could not close the gap.",
+    )
+    parser.add_argument(
+        "--reachable-sectors",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Assign each dummy an exit-vector-reachable sector from all "
+        "sectors within --reachable-angle, ranked by field well-depth, rather "
+        "than only the build plan's top-N sectors. Fixes cases where the "
+        "geometrically reachable sector was ranked low in the plan.",
+    )
+    parser.add_argument(
+        "--reachable-angle",
+        type=float,
+        default=30.0,
+        help="Angular cone (degrees) for --reachable-sectors dummy assignment.",
     )
     parser.add_argument(
         "--cross-attention-weight",

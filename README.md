@@ -168,8 +168,10 @@ Reports OBC-GBSA and (optionally) explicit TIP3P solvation energies for each mol
 --max-heavy-atoms 45   # optional hard cap; off by default (soft size penalty ranks)
 --max-linker-atoms 17  # bridge mode: drop linkers with more heavy atoms before 3D embed
 --diversity-threshold 0.5   # pre-step fragment-level ECFP4 diversity; 1.0 = off
---max-clash-score 0.5
+--max-clash-score 0.5   # soft top-3 clash; rejects C > 0.5 Å²
+--max-clash-atom 1.0    # hard per-atom gate: reject any atom with severity > 1.0 Å²
 --max-field-score 0.5
+--size-prior 0.05    # weight of n_heavy/70 (scale only); 0 disables. ~0.034 for linker-scale (~70 atoms)
 --sector-match-weight 0.25
 --drop-2d            # default: grow every fragment (single mode) / every span-fitting linker (bridge), rank by 3D score
 --no-drop-2d         # restore 2D vector-match prefilter selection
@@ -234,6 +236,8 @@ For each sample point on several spherical shells, PocketField evaluates the int
 - `gradients`: `(probes, shells, samples, 3)` energy gradients.
 - `sector_ids`: `(samples,)` sector assignment per direction.
 - `sector_centers`: `(sectors, 3)` unit sector-center directions.
+
+The Lennard-Jones repulsion is capped per atom pair at `+--vdw-cap` kcal/mol (default 20, `0` disables). The raw 12-6 wall reaches ~10⁷ kcal/mol at grid points inside a pocket atom; the cap bounds that region (zero gradient inside it) while leaving the attractive well and the 50 kcal/mol field-score normalisation untouched, so candidate scores are unchanged. Electrostatics use a constant `--dielectric` (default 20).
 
 ### Sectors
 
@@ -312,18 +316,27 @@ PocketField computes a 15-dim coefficient vector for each sector and a matching 
 [12] depth            [13] water_displacement  [14] buried_polar_support
 ```
 
-Sector coefficients come from probe-well strength, best-shell depth, steric openness, polarity/rigidity preference, and burial-dependent water-displacement and buried-polar support. Fragment/linker features come from atom types, donor/acceptor counts, formal charge, aromaticity, heavy-atom count, bond-rigidity proxy, and probe tags.
+Sector coefficients come from probe-well strength, best-shell depth, steric openness, polarity/rigidity preference, and burial-dependent water-displacement and buried-polar support. Fragment/linker features come from atom types, donor/acceptor counts, formal charge, aromaticity, heavy-atom count, bond-rigidity proxy, and probe tags. The three size dims are a soft partition (`small/medium/large` peak at different sizes) rather than copies of a single size scalar.
 
-The match score is:
+Only the **six chemistry dims** (`hydrophobic`, `hbond_donor`, `hbond_acceptor`, `positive`, `negative`, `aromatic`) are matched: "pocket wants X" and "molecule has X" point the same way. Matching uses **cosine similarity**, not a raw dot product. A raw dot grows with the number of features on the candidate, so feature-rich/large fragments scored "better" while `pf_score`'s size penalty works the other way — that magnitude bias was the residual anti-prediction. Cosine is invariant to how much of a composition there is. Size is a one-sided *capacity* relation: a small fragment fits anywhere, so only overfilling a sector's open room is penalised.
 
 ```text
 sector_match_score =
-  -dot(sector_vector, candidate_vector)
-  + mismatch_penalty
+  -cosine(sector_chem, candidate_chem)
+  + 0.5 * max(0, candidate.large_size - sector.steric_openness)   # overfill
   + unsupported_polar_desolvation_penalty
 ```
 
-Lower is better. The desolvation penalty is applied **outside** the dot product so a desolvation risk penalizes unsupported buried polar atoms rather than rewarding polar fragments.
+Lower is better. The desolvation penalty is applied **outside** the similarity so a desolvation risk penalizes unsupported buried polar atoms rather than rewarding polar fragments.
+
+Evaluated against the real `pf_score` on a 442-candidate enumeration (`test2`):
+
+| descriptor | Spearman(2D, pf_score) | ρ vs field / clash / n_heavy | Top-10 EF | Top-10 mean pf (all = 0.1538) |
+|---|---|---|---|---|
+| old full-vector dot | −0.68 | −0.26 / −0.15 / −0.75 | 0.0 | 0.1667 (worse than avg) |
+| chemistry cosine | **+0.42** | +0.21 / +0.02 / +0.42 | **8.8** | 0.1488 (better than avg) |
+
+The old descriptor was anti-predictive on every component (it rewarded heavy atoms that `pf_score` penalises); the cosine version agrees with all three. Head recall is still modest (2 of the pf Top-10), which is why `--drop-2d` remains the default rather than using this as a hard prefilter.
 
 ### Cross-attention re-ranking (`--no-drop-2d` only)
 
@@ -343,16 +356,27 @@ The base score uses **similarity** (the fragment should be what the pocket wants
 
 ### Scoring
 
-PocketField scores are normalized to `[0, 1]` (lower is better):
+PocketField scores are lower-is-better; the field and clash components are in `[0, 1]` and the final score is a weighted sum (max 0.70):
 
 ```text
 per_atom:   norm = (E_raw - E_min) / 50        # clip [0,1], 50 kcal/mol cap
-field_score = mean(norm over heavy atoms)
+field_score = mean(norm over grown atoms)      # anchored growth
+            = mean(norm over all heavy atoms)  # de-novo (no fixed anchor)
 
-clash_score = min(1.0, Σ overlap² / (n_heavy × 3.0 Å²))
+per_atom clash severity c_i = max over pocket atoms of w · overlap²
+overlap = r_pocket + r_ligand - 0.45 - d (Å);  w = 1.0 backbone, 0.3 sidechain
+C           = mean of the 3 largest c_i          # top-3: one crash can't be diluted
+clash_score = C / (C + 0.5)                      # monotone, [0,1), never hard-clipped
+clash_max_atom = max_i c_i                       # drives the hard per-atom gate
 
-pf_score = 0.35 × field_score + 0.30 × clash_score + 0.15 × (n_heavy / 70)
+pf_score = 0.35 × field_score + 0.30 × clash_score + 0.05 × (n_heavy / 70)
 ```
+
+In anchored growth the field term averages over the **grown atoms only**. The docked anchor is identical across candidates, so including it (35 of ~48 heavy atoms) mostly measures the constant anchor and dilutes the part being designed: the whole-molecule mean has a spread of 0.015 across candidates, the grown-only mean 0.057. The whole-molecule value is still stored as `field_score_whole` for diagnostics. De-novo keeps the whole molecule, since nothing is fixed. The clash term uses the same grown-atom set.
+
+The clash term is a **top-3 mean** of per-atom severities, not a per-heavy-atom average: averaging over the whole molecule let a single deep penetration vanish in a large, otherwise-clean candidate.
+
+The size prior is `0.05` (`--size-prior`, `0` disables): a mild compactness preference, small enough that field fit and clash decide the ranking. At the old `0.15` weight the ordering of clash-free candidates was almost purely by size (Spearman with `n_heavy` = +0.96). The default was calibrated on 37–54 heavy-atom single-arm growth, where the term contributes 0.026–0.039; at ~70-heavy-atom linker scale the same setting is ~40% stronger, so use ≈`0.034` to keep the calibrated strength.
 
 `grow` ranks candidates by `pf_score` alone. Under `--no-drop-2d`, the sector-match score selects which fragment fills each sector; under the default `--drop-2d` even that selection is skipped — every fragment is enumerated and only the 3D score decides.
 
@@ -426,7 +450,8 @@ Important filters:
 ```bash
 --max-heavy-atoms 45   # optional; off by default — size is ranked via the soft penalty
 --diversity-threshold 0.5   # pre-step fragment-level ECFP4 diversity; 1.0 = off
---max-clash-score 0.5
+--max-clash-score 0.5   # soft top-3 clash; rejects C > 0.5 Å²
+--max-clash-atom 1.0    # hard per-atom gate: reject any atom with severity > 1.0 Å²
 --max-field-score 0.5
 ```
 
@@ -440,7 +465,7 @@ pocketfield design \
 
 This uses `RetrosynthesisValidator` from the bundled `pocketfield/merge_utils.py` (override with `--retro-script`). PocketField marks newly formed anchor-fragment or anchor-linker bonds with isotope pair `88/99`, calls the validator, then strips isotopes before writing outputs.
 
-Scores are normalised to `[0, 1]`, so to disable the field/clash filters set them to `1.0` (`--max-clash-score 1.0 --max-field-score 1.0`); for real pockets, keep them strict.
+To disable the field/clash filters, raise the thresholds above their maxima (`--max-clash-score 1.0 --max-field-score 1.0` disables both soft filters, since `clash_score < 1` and `field_score ≤ 1`; use a large value such as `--max-clash-atom 1e9` to disable the hard per-atom gate); for real pockets, keep them strict.
 
 ### Diversity selection
 
@@ -448,7 +473,9 @@ Scores are normalised to `[0, 1]`, so to disable the field/clash filters set the
 
 ### 2D vector-match prefilter (dropped)
 
-`--drop-2d` (default on; `--no-drop-2d` restores the old path) removes the 15-dim vector-match score from candidate *selection*. The match was never part of the final ranking (`score = 0.35·field + 0.30·clash + 0.15·n_heavy/70`); it only pre-filtered which fragments/linkers got embedded. In both growth modes that prefilter was anti-predictive of the 3D field fit, so with it dropped `grow` enumerates every fragment (single mode) or every span-fitting linker (bridge mode — the geometric span check is feasibility, not chemistry, and is kept) and lets the 3D score rank the whole library. Pair/multi growth is skipped under `--drop-2d`, since enumerating all fragment combinations is intractable without a prefilter.
+`--drop-2d` (default on; `--no-drop-2d` restores the old path) removes the 15-dim vector-match score from candidate *selection*. The match was never part of the final ranking (`score = 0.35·field + 0.30·clash + 0.05·n_heavy/70`); it only pre-filtered which fragments/linkers got embedded. In both growth modes that prefilter was anti-predictive of the 3D field fit, so with it dropped `grow` enumerates every fragment (single mode) or every span-fitting linker (bridge mode — the geometric span check is feasibility, not chemistry, and is kept) and lets the 3D score rank the whole library. Pair/multi growth is skipped under `--drop-2d`, since enumerating all fragment combinations is intractable without a prefilter.
+
+The anti-prediction traced to two compounding size biases: `steric_openness`, `large_size`, and `depth` were all the same size scalar (ρ = ±1.0), so the dot counted size four times; and even after restricting to chemistry dims, a raw dot grows with the number of features, so large fragments still scored "better" while `pf_score`'s size penalty (`0.05·n_heavy/70`) works the other way. Replacing the match with a chemistry **cosine** (magnitude-invariant) plus a one-sided size-capacity term (see "Vector matching") turns it from anti-predictive (Spearman(2D, `pf_score`) = −0.68) into predictive (+0.42) with a Top-10 enrichment factor of ~8.8. Head recall is still only 2/10 of the true Top-10, so a hard prefilter would still drop most of the best candidates — `--drop-2d` (full enumeration, 3D ranking) stays the default.
 
 Under `--drop-2d` the 2D feature vectors and per-sector rankings are not even computed or written — `sector_coefficients.json`, `fragment_features.json`, `linker_features.json`, and `sector_stats.json` are omitted. Only `dummy_sector_assignments.json` remains, carrying the sector geometry (direction) and field well-depth score straight from the build plan; the dummy-sector assignment still needs that geometry to seed the de-novo alignment direction, but the 15-dim chemistry vector itself is unused.
 

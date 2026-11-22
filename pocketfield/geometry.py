@@ -246,36 +246,52 @@ def _anchor_frozen_indices(mol: Any, relax_radius: int = 1) -> list[int]:
     return [idx for idx in sorted(anchor_set) if idx not in relax]
 
 
-def _fit_to_anchor_pose(mol: Any, anchor_pose: dict[str, Any], conf_id: int = 0) -> None:
-    target = np.asarray(anchor_pose["heavy_coords"], dtype=np.float64)
-    if target.size == 0:
+def _fit_to_coord_map(
+    mol: Any,
+    coord_map: dict[int, Any],
+    translation: tuple[float, float, float],
+    conf_id: int = 0,
+) -> None:
+    """Rigidly re-register the whole molecule onto the docked anchor pose.
+
+    The correspondence comes from *coord_map* (mol atom idx -> SDF coordinate),
+    which is built by substructure matching and is therefore order-independent —
+    unlike pairing anchor atoms with the SDF by list order, which silently maps
+    atoms onto the wrong scaffold positions. ``translation`` re-adds the SDF
+    centroid that :func:`_anchor_coord_map` subtracted before embedding. Only
+    anchor atoms are used as Kabsch landmarks (linker-attachment pins are
+    excluded) so the grown/linker region is left free.
+    """
+    cx, cy, cz = translation
+    landmark_idx = [
+        idx
+        for idx in coord_map
+        if mol.GetAtomWithIdx(idx).HasProp("pocketfield_anchor")
+    ]
+    if not landmark_idx:
         return
     conf = mol.GetConformer(conf_id)
-    anchor_indices = [
-        atom.GetIdx()
-        for atom in mol.GetAtoms()
-        if atom.HasProp("pocketfield_anchor") and atom.GetAtomicNum() > 1
-    ]
-    if len(anchor_indices) != len(target):
-        return
     current = np.asarray(
-        [list(conf.GetAtomPosition(index)) for index in anchor_indices],
+        [list(conf.GetAtomPosition(idx)) for idx in landmark_idx], dtype=np.float64
+    )
+    target = np.asarray(
+        [
+            [coord_map[idx].x + cx, coord_map[idx].y + cy, coord_map[idx].z + cz]
+            for idx in landmark_idx
+        ],
         dtype=np.float64,
     )
     all_positions = np.asarray(
         [list(conf.GetAtomPosition(index)) for index in range(mol.GetNumAtoms())],
         dtype=np.float64,
     )
-
-    if len(anchor_indices) == 1:
+    if len(landmark_idx) == 1:
         transformed = all_positions + (target[0] - current[0])
     else:
-        rotation, translation = _kabsch_transform(current, target)
-        transformed = all_positions @ rotation + translation
+        rotation, trans = _kabsch_transform(current, target)
+        transformed = all_positions @ rotation + trans
     for index, xyz in enumerate(transformed):
         conf.SetAtomPosition(index, tuple(float(value) for value in xyz))
-    for atom_index, xyz in zip(anchor_indices, target, strict=True):
-        conf.SetAtomPosition(atom_index, tuple(float(value) for value in xyz))
 
 
 def _kabsch_transform(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -349,6 +365,33 @@ def _dummy_sector_assignments(
     if missing:
         raise ValueError(f"--anchor-structure is missing dummy isotope/map labels for: {missing}")
     return assignments
+
+
+def _all_sector_geometry(
+    energies: np.ndarray,
+    sector_ids: np.ndarray,
+    sector_centers: np.ndarray,
+) -> dict[int, dict[str, Any]]:
+    """Geometry + well-depth score for *every* sector (not just plan top-N).
+
+    Used by reachability-aware dummy assignment so a dummy can be bound to the
+    geometrically reachable sector even when the build plan ranked it low.
+    ``score`` mirrors :func:`rank_single_sectors` (mean of the lowest 25% of
+    energies in the sector); lower is a deeper, more favourable well.
+    """
+    geometry: dict[int, dict[str, Any]] = {}
+    for sector_id in range(sector_centers.shape[0]):
+        mask = sector_ids == sector_id
+        if not np.any(mask):
+            continue
+        flat = np.sort(energies[:, :, mask].ravel())
+        q = max(1, int(np.ceil(flat.size * 0.25)))
+        geometry[int(sector_id)] = {
+            "sector_id": int(sector_id),
+            "direction": np.asarray(sector_centers[sector_id], dtype=np.float64).tolist(),
+            "score": float(np.mean(flat[:q])),
+        }
+    return geometry
 
 
 def _sector_assignment(

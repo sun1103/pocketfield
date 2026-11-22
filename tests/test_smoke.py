@@ -46,6 +46,30 @@ class PocketFieldSmokeTest(unittest.TestCase):
             self.assertEqual(len(plan["single_sector_growing"]), 3)
             self.assertEqual(len(plan["paired_sector_growing"]), 3)
 
+            meta = json.loads((Path(tmp) / "metadata.json").read_text())
+            self.assertEqual(meta["vdw_cap"], 20.0)
+
+    def test_vdw_cap_bounds_repulsion_without_touching_well(self) -> None:
+        from pocketfield.atoms import Atom
+        from pocketfield.field import compute_field
+        from pocketfield.probes import get_probes
+
+        atom = Atom(1, "CA", "ALA", "A", 1, "C", np.zeros(3), 1.70, 0.08, 0.0,
+                    False, False, True, False)
+        overlapping = np.array([[[0.2, 0.0, 0.0]]])   # deep inside the atom
+        well = np.array([[[3.2, 0.0, 0.0]]])          # LJ well region
+        # 'positive' has no H-bond / hydrophobic well so the capped region is
+        # pure Lennard-Jones (the atom carries no charge → no Coulomb either).
+        probes = get_probes("positive")
+        e_hard, g_hard = compute_field([atom], overlapping, probes, vdw_cap=0.0)
+        e_cap, g_cap = compute_field([atom], overlapping, probes, vdw_cap=20.0)
+        self.assertGreater(e_hard[0, 0, 0], 1.0e6)
+        self.assertAlmostEqual(e_cap[0, 0, 0], 20.0, places=4)
+        self.assertEqual(float(np.linalg.norm(g_cap[0, 0, 0])), 0.0)
+        e_well_hard, _ = compute_field([atom], well, probes, vdw_cap=0.0)
+        e_well_cap, _ = compute_field([atom], well, probes, vdw_cap=20.0)
+        self.assertAlmostEqual(e_well_hard[0, 0, 0], e_well_cap[0, 0, 0], places=9)
+
     def test_grow_outputs_rdkit_candidates_when_rdkit_available(self) -> None:
         try:
             import rdkit  # noqa: F401
@@ -95,6 +119,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                     "2",
                     "--max-clash-score",
                     "1000",
+                    "--max-clash-atom",
+                    "1000",
                     "--max-field-score",
                     "10000",
                 ]
@@ -115,6 +141,18 @@ class PocketFieldSmokeTest(unittest.TestCase):
             self.assertIn("score_mean", candidates["candidates"][0])
             self.assertGreaterEqual(candidates["candidates"][0]["n_conformers"], 1)
             self.assertGreaterEqual(candidates["candidates"][0]["best_conf_id"], 0)
+            # Reworked clash: top-k severity is reported and the hard per-atom
+            # gate threshold is recorded.
+            self.assertIn("clash_score_raw", candidates["candidates"][0])
+            self.assertIn("clash_max_atom", candidates["candidates"][0])
+            self.assertIn("max_clash_atom", candidates["filters"])
+            # De-novo has no fixed anchor, so field fit is averaged over the
+            # whole molecule: no grown subset, field_score == field_score_whole.
+            cand = candidates["candidates"][0]
+            self.assertIn("field_score_whole", cand)
+            self.assertIsNone(cand["field_score_grown"])
+            self.assertAlmostEqual(cand["field_score"], cand["field_score_whole"], places=9)
+            self.assertEqual(candidates["filters"]["size_prior"], 0.05)
 
             inspect_rc = main(
                 [
@@ -184,6 +222,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                     "--fragments-per-sector",
                     "2",
                     "--max-clash-score",
+                    "1000",
+                    "--max-clash-atom",
                     "1000",
                     "--max-field-score",
                     "10000",
@@ -260,6 +300,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                     "80",
                     "--max-clash-score",
                     "1000",
+                    "--max-clash-atom",
+                    "1000",
                     "--max-field-score",
                     "10000",
                     "--fragment-library",
@@ -304,6 +346,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                     "--fragments-per-sector",
                     "2",
                     "--max-clash-score",
+                    "1000",
+                    "--max-clash-atom",
                     "1000",
                     "--max-field-score",
                     "10000",
@@ -373,6 +417,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                     "2",
                     "--max-clash-score",
                     "1000",
+                    "--max-clash-atom",
+                    "1000",
                     "--max-field-score",
                     "10000",
                 ]
@@ -385,6 +431,17 @@ class PocketFieldSmokeTest(unittest.TestCase):
             candidates = json.loads((grow_dir / "candidates.json").read_text())
             self.assertGreater(candidates["candidate_count"], 0)
             self.assertIn("dummy_sector_angles", candidates["candidates"][0])
+            # Anchored growth: field fit is averaged over the grown atoms only
+            # and ranked with the 0.05 size prior.
+            cand = candidates["candidates"][0]
+            self.assertIsNotNone(cand["field_score_grown"])
+            self.assertAlmostEqual(cand["field_score"], cand["field_score_grown"], places=9)
+            expected = (
+                0.35 * cand["field_score"]
+                + 0.30 * cand["clash_score"]
+                + 0.05 * (cand["heavy_atoms"] / 70.0)
+            )
+            self.assertAlmostEqual(cand["score"], expected, places=6)
 
     def test_grow_accepts_disconnected_mapped_anchor_when_rdkit_available(self) -> None:
         try:
@@ -438,6 +495,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                         "--fragments-per-sector",
                         "2",
                         "--max-clash-score",
+                        "1000",
+                        "--max-clash-atom",
                         "1000",
                         "--max-field-score",
                         "10000",
@@ -505,6 +564,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                         "--fragments-per-sector",
                         "2",
                         "--max-clash-score",
+                        "1000",
+                        "--max-clash-atom",
                         "1000",
                         "--max-field-score",
                         "10000",
@@ -599,6 +660,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                         "2",
                         "--max-clash-score",
                         "1000",
+                        "--max-clash-atom",
+                        "1000",
                         "--max-field-score",
                         "10000",
                     ]
@@ -692,6 +755,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                         "--fragments-per-sector",
                         "2",
                         "--max-clash-score",
+                        "1000",
+                        "--max-clash-atom",
                         "1000",
                         "--max-field-score",
                         "10000",
@@ -847,6 +912,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                     "2",
                     "--max-clash-score",
                     "1000",
+                    "--max-clash-atom",
+                    "1000",
                     "--max-field-score",
                     "10000",
                     "--pose-refine",
@@ -907,6 +974,8 @@ class PocketFieldSmokeTest(unittest.TestCase):
                     "--fragments-per-sector",
                     "2",
                     "--max-clash-score",
+                    "1000",
+                    "--max-clash-atom",
                     "1000",
                     "--max-field-score",
                     "10000",
