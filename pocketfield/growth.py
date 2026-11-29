@@ -135,11 +135,30 @@ def _growth_requests(
     fragments: list[Any],
     linkers: list[Any],
     drop_2d: bool = True,
+    fragments_by_map: dict[int, list[Any]] | None = None,
+    fragment_rankings_by_map: dict[int, dict[int, list[dict[str, Any]]]] | None = None,
+    sector_stats_by_map: dict[int, dict[int, dict[str, float]]] | None = None,
 ) -> list[dict[str, Any]]:
     del plan
     del top_sectors
     requests: list[dict[str, Any]] = []
     request_limit = max(1, request_limit)
+
+    # Per-dummy fragment sets: a branch (dummy) may restrict growth to its own
+    # library. Unlisted dummies fall back to the shared library/rankings/stats.
+    fragments_by_map = fragments_by_map or {}
+    fragment_rankings_by_map = fragment_rankings_by_map or {}
+    sector_stats_by_map = sector_stats_by_map or {}
+
+    def frags_for(anchor_map: int) -> list[Any]:
+        return fragments_by_map.get(anchor_map, fragments)
+
+    def rankings_for(anchor_map: int) -> dict[int, list[dict[str, Any]]]:
+        return fragment_rankings_by_map.get(anchor_map, fragment_rankings)
+
+    def stats_for(anchor_map: int) -> dict[int, dict[str, float]]:
+        return sector_stats_by_map.get(anchor_map, sector_stats)
+
     dummy_options = [
         (anchor_map, dummy_sectors.get(anchor_map, []))
         for anchor_map in anchor_maps
@@ -167,7 +186,7 @@ def _growth_requests(
     if drop_2d:
         for anchor_map, sectors in dummy_options:
             direction = _mean_direction([s["direction"] for s in sectors])
-            for fragment in _enumerate_fragments(fragments):
+            for fragment in _enumerate_fragments(frags_for(anchor_map)):
                 requests.append(
                     {
                         "mode": "single",
@@ -189,15 +208,16 @@ def _growth_requests(
 
     for anchor_map, sectors in dummy_options:
         covers = _fragment_sector_cover(
-            fragment_rankings, sectors, fragments_per_sector,
+            rankings_for(anchor_map), sectors, fragments_per_sector,
         )
+        map_stats = stats_for(anchor_map)
         for cover in covers:
             covered = cover["covered_sectors"]
             direction = _mean_direction([s["direction"] for s in covered])
             scores = [
                 _sector_normalized_score(
                     cover["sector_scores"][s["sector_id"]], s,
-                    sector_stats[s["sector_id"]],
+                    map_stats[s["sector_id"]],
                 )
                 for s in covered
             ]
@@ -223,10 +243,12 @@ def _growth_requests(
         pair_limit = max(1, fragments_per_sector // 2)
         for dummy_pair in itertools.combinations(dummy_options, 2):
             (map_a, sectors_a), (map_b, sectors_b) = dummy_pair
-            covers_a = _fragment_sector_cover(fragment_rankings, sectors_a, pair_limit)
-            covers_b = _fragment_sector_cover(fragment_rankings, sectors_b, pair_limit)
+            covers_a = _fragment_sector_cover(rankings_for(map_a), sectors_a, pair_limit)
+            covers_b = _fragment_sector_cover(rankings_for(map_b), sectors_b, pair_limit)
             if not covers_a or not covers_b:
                 continue
+            stats_a = stats_for(map_a)
+            stats_b = stats_for(map_b)
             for cover_a in covers_a:
                 for cover_b in covers_b:
                     resolved = _resolve_sector_competition([cover_a, cover_b])
@@ -238,14 +260,14 @@ def _growth_requests(
                     score_a = float(np.mean([
                         _sector_normalized_score(
                             res_a["sector_scores"][s["sector_id"]],
-                            s, sector_stats[s["sector_id"]],
+                            s, stats_a[s["sector_id"]],
                         )
                         for s in res_a["covered_sectors"]
                     ])) if res_a["covered_sectors"] else 0.0
                     score_b = float(np.mean([
                         _sector_normalized_score(
                             res_b["sector_scores"][s["sector_id"]],
-                            s, sector_stats[s["sector_id"]],
+                            s, stats_b[s["sector_id"]],
                         )
                         for s in res_b["covered_sectors"]
                     ])) if res_b["covered_sectors"] else 0.0
@@ -277,7 +299,7 @@ def _growth_requests(
         for dummy_combo in itertools.combinations(dummy_options, depth):
             cover_lists = [
                 _fragment_sector_cover(
-                    fragment_rankings,
+                    rankings_for(anchor_map),
                     dummy_sectors[anchor_map],
                     fragments_per_sector,
                 )
@@ -305,7 +327,7 @@ def _growth_requests(
                                     _sector_normalized_score(
                                         resolved[index]["sector_scores"][s["sector_id"]],
                                         s,
-                                        sector_stats[s["sector_id"]],
+                                        stats_for(dummy_combo[index][0])[s["sector_id"]],
                                     )
                                     for s in resolved[index]["covered_sectors"]
                                 ])),
@@ -392,6 +414,9 @@ def _bridge_requests(
                                 "target_span": linker.get("target_span"),
                                 "linker_span": linker.get("linker_span"),
                                 "span_error": linker.get("span_error"),
+                                "exit_angle_mean": linker.get("exit_angle_mean"),
+                                "exit_angle_min": linker.get("exit_angle_min"),
+                                "exit_angle_max": linker.get("exit_angle_max"),
                             },
                             "direction": union_direction,
                             "attachments": [
@@ -454,6 +479,9 @@ def _rank_bridge_linkers(
                     "linker_span": geometry["span"],
                     "target_span": geometry["target"],
                     "span_error": geometry["error"],
+                    "exit_angle_mean": geometry.get("exit_angle_mean"),
+                    "exit_angle_min": geometry.get("exit_angle_min"),
+                    "exit_angle_max": geometry.get("exit_angle_max"),
                 }
             )
         rng = random.Random(random_seed)
@@ -493,6 +521,9 @@ def _rank_bridge_linkers(
                 "linker_span": geometry["span"],
                 "target_span": geometry["target"],
                 "span_error": geometry["error"],
+                "exit_angle_mean": geometry.get("exit_angle_mean"),
+                "exit_angle_min": geometry.get("exit_angle_min"),
+                "exit_angle_max": geometry.get("exit_angle_max"),
             }
         )
     ranked_linkers.sort(key=lambda item: item["score"])
@@ -540,7 +571,7 @@ def _linker_geometry_score(
         if map_a not in neighbor_coords or map_b not in neighbor_coords:
             return {"target": 0.0, "span": 0.0, "error": 0.0, "penalty": 0.0}
         target = float(np.linalg.norm(neighbor_coords[map_a] - neighbor_coords[map_b]))
-    spans = _sample_linker_spans(Chem, linker, conformers)
+    spans, exit_angles = _sample_linker_geometry(Chem, linker, conformers)
     if not spans:
         return None
     # Reject linkers too short to span the gap, and also linkers whose most
@@ -553,37 +584,53 @@ def _linker_geometry_score(
         return None
     if min_span > target + tolerance:
         return None
-    return {
+    geometry = {
         "target": target,
         "span": float(best_span),
         "error": float(shortfall),
         "penalty": float(shortfall / max(tolerance, 1e-6)) if tolerance > 0.0 else 0.0,
     }
+    geometry.update(_exit_angle_stats(exit_angles))
+    return geometry
 
 
-def _sample_linker_spans(Chem: Any, linker: Any, conformers: int) -> list[float]:
+def _sample_linker_geometry(
+    Chem: Any,
+    linker: Any,
+    conformers: int,
+) -> tuple[list[float], list[float] | None]:
+    """Sample linker span and attachment exit-angle across conformers.
+
+    Span is the attachment-atom-to-attachment-atom distance (the heavy
+    neighbours of the two dummies; a dummy-to-dummy span would overstate reach).
+    The exit angle is the angle between the two attachment atoms' inward
+    continuation directions, each the mean unit vector to its non-dummy heavy
+    neighbours: 180 deg is linear (para-like), ~120/60 deg is meta/ortho-like.
+    The measure is invariant to flipping either direction. ``exit_angles`` is
+    ``None`` when the linker cannot be embedded or its two attachments are the
+    same atom.
+    """
     cache = getattr(_sample_linker_spans, "_cache", None)
     if cache is None:
         cache = {}
         setattr(_sample_linker_spans, "_cache", cache)
     cache_key = (linker.smiles, max(1, conformers))
     if cache_key in cache:
-        return cache[cache_key]
+        entry = cache[cache_key]
+        if isinstance(entry, dict):
+            return list(entry.get("spans", [])), entry.get("exit_angles")
+        # Legacy span-only entries (in-memory list form).
+        return list(entry), None
 
     try:
         from rdkit import RDLogger
         from rdkit.Chem import AllChem
     except ImportError:
-        return []
+        return [], None
 
     RDLogger.DisableLog("rdApp.*")
     try:
         mol = Chem.AddHs(Chem.MolFromSmiles(linker.smiles))
-        # The linker bridges the anchor via its attachment atoms (the heavy
-        # neighbours of the dummies), which bond to the anchor's connection
-        # atoms after the dummies are stripped. Measure the attachment-to-
-        # attachment span, not the dummy-to-dummy span (which is ~1-1.4 Å
-        # longer and mis-states how far the linker can actually reach).
         attach_a = _find_dummy(mol, 1).GetNeighbors()[0].GetIdx()
         attach_b = _find_dummy(mol, 2).GetNeighbors()[0].GetIdx()
         conf_ids = AllChem.EmbedMultipleConfs(
@@ -592,34 +639,103 @@ def _sample_linker_spans(Chem: Any, linker: Any, conformers: int) -> list[float]
             randomSeed=17,
             pruneRmsThresh=0.25,
         )
-        spans = []
+        spans: list[float] = []
+        angles: list[float] | None = [] if attach_a != attach_b else None
         for conf_id in conf_ids:
             conf = mol.GetConformer(conf_id)
             span = conf.GetAtomPosition(attach_a).Distance(conf.GetAtomPosition(attach_b))
             spans.append(float(span))
-        cache[cache_key] = spans
-        return spans
+            if angles is None:
+                continue
+            inward_a = _attachment_inward_direction(mol, conf, attach_a)
+            inward_b = _attachment_inward_direction(mol, conf, attach_b)
+            if inward_a is None or inward_b is None:
+                angles = None
+                continue
+            cosine = float(np.clip(np.dot(inward_a, inward_b), -1.0, 1.0))
+            angles.append(float(np.degrees(np.arccos(cosine))))
+        cache[cache_key] = {"spans": spans, "exit_angles": angles}
+        return spans, angles
     except Exception:
-        cache[cache_key] = []
-        return []
+        cache[cache_key] = {"spans": [], "exit_angles": None}
+        return [], None
     finally:
         RDLogger.EnableLog("rdApp.*")
 
 
-def _load_linker_span_cache(linker_library: str | Path) -> dict[tuple[str, int], list[float]]:
-    """Load persisted linker span cache from disk if it exists."""
-    cache_path = Path(str(linker_library) + ".spans.v2.json")
-    if not cache_path.exists():
+def _attachment_inward_direction(mol: Any, conf: Any, atom_idx: int) -> np.ndarray | None:
+    """Mean unit vector from an attachment atom toward its non-dummy heavy neighbours."""
+    origin = np.asarray(list(conf.GetAtomPosition(atom_idx)), dtype=np.float64)
+    direction = np.zeros(3, dtype=np.float64)
+    for neighbor in mol.GetAtomWithIdx(atom_idx).GetNeighbors():
+        if neighbor.GetAtomicNum() <= 1:
+            continue
+        vec = np.asarray(list(conf.GetAtomPosition(neighbor.GetIdx())), dtype=np.float64) - origin
+        norm = float(np.linalg.norm(vec))
+        if norm > 1e-8:
+            direction += vec / norm
+    norm = float(np.linalg.norm(direction))
+    if norm < 1e-8:
+        return None
+    return direction / norm
+
+
+def _exit_angle_stats(angles: list[float] | None) -> dict[str, float]:
+    if not angles:
         return {}
-    try:
-        raw = json.loads(cache_path.read_text(encoding="utf-8"))
-        return {(str(k.split("||")[0]), int(k.split("||")[1])): v for k, v in raw.items()}
-    except Exception:
+    values = np.asarray([angle for angle in angles if np.isfinite(angle)], dtype=np.float64)
+    if values.size == 0:
         return {}
+    return {
+        "exit_angle_mean": float(values.mean()),
+        "exit_angle_min": float(values.min()),
+        "exit_angle_max": float(values.max()),
+    }
+
+
+def _sample_linker_spans(Chem: Any, linker: Any, conformers: int) -> list[float]:
+    """Span-only view of :func:`_sample_linker_geometry` (shared cache)."""
+    spans, _angles = _sample_linker_geometry(Chem, linker, conformers)
+    return spans
+
+
+def _load_linker_span_cache(
+    linker_library: str | Path,
+) -> dict[tuple[str, int], dict[str, Any]]:
+    """Load the linker span/exit-angle cache, preferring v3 over span-only v2."""
+    base = str(linker_library)
+    for suffix, has_angles in ((".spans.v3.json", True), (".spans.v2.json", False)):
+        cache_path = Path(base + suffix)
+        if not cache_path.exists():
+            continue
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        cache: dict[tuple[str, int], dict[str, Any]] = {}
+        for key, value in raw.items():
+            smiles, conf = key.split("||")
+            if has_angles and isinstance(value, dict):
+                cache[(smiles, int(conf))] = {
+                    "spans": value.get("spans", []),
+                    "exit_angles": value.get("exit_angles"),
+                }
+            else:
+                cache[(smiles, int(conf))] = {"spans": value, "exit_angles": None}
+        return cache
+    return {}
 
 
 def _save_linker_span_cache(linker_library: str | Path, cache: dict) -> None:
-    """Persist linker span cache to disk."""
-    cache_path = Path(str(linker_library) + ".spans.v2.json")
-    serializable = {f"{smi}||{conf}": spans for (smi, conf), spans in cache.items()}
+    """Persist the span/exit-angle cache as v3 (angles may be None)."""
+    cache_path = Path(str(linker_library) + ".spans.v3.json")
+    serializable: dict[str, dict[str, Any]] = {}
+    for (smiles, conf), entry in cache.items():
+        if isinstance(entry, dict):
+            serializable[f"{smiles}||{conf}"] = {
+                "spans": entry.get("spans", []),
+                "exit_angles": entry.get("exit_angles"),
+            }
+        else:
+            serializable[f"{smiles}||{conf}"] = {"spans": entry, "exit_angles": None}
     cache_path.write_text(json.dumps(serializable, ensure_ascii=False), encoding="utf-8")

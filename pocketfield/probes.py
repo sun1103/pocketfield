@@ -28,6 +28,20 @@ class Probe:
             "hydrophobic_strength": self.hydrophobic_strength,
         }
 
+    @classmethod
+    def from_json(cls, payload: dict) -> "Probe":
+        return cls(
+            name=str(payload["name"]),
+            radius=float(payload["radius"]),
+            epsilon=float(payload["epsilon"]),
+            charge=float(payload.get("charge", 0.0)),
+            donor=bool(payload.get("donor", False)),
+            acceptor=bool(payload.get("acceptor", False)),
+            hydrophobic=bool(payload.get("hydrophobic", False)),
+            hbond_strength=float(payload.get("hbond_strength", 2.5)),
+            hydrophobic_strength=float(payload.get("hydrophobic_strength", 1.0)),
+        )
+
 
 PROBES: dict[str, Probe] = {
     "hydrophobic": Probe(

@@ -153,6 +153,8 @@ Reports OBC-GBSA and (optionally) explicit TIP3P solvation energies for each mol
 --sectors 64
 --pocket-radius 8.0
 --probes hydrophobic,hbond_donor,hbond_acceptor,positive,negative
+--hbond-directional            # opt-in: gate H-bonds by estimated donor/lone-pair directions
+--hbond-angle-cutoff 60       # cone half-angle for --hbond-directional
 
 # grow / design
 --anchor-smiles 'c1cc([*:1])ccc1[*:2]'
@@ -160,9 +162,13 @@ Reports OBC-GBSA and (optionally) explicit TIP3P solvation energies for each mol
 --reference-ligand path/to/reference.sdf
 --sectors-per-dummy 4
 --dummy-angle-cutoff 80
+--local-sectors          # sample the field in a cone around each dummy exit vector
+--local-directions 64    # cone directions per dummy under --local-sectors
+--local-radii 1.5,2.5,3.5,4.5
 --bridge-anchor-dummies
 --linker-library examples/linkers.csv
 --fragment-library examples/fragments.csv
+--branch-fragments branches.json  # per-dummy fragment libraries: {"1": "aryl.csv", "2": "amide.csv"}
 --growth-depth 3
 --request-limit 5000
 --max-heavy-atoms 45   # optional hard cap; off by default (soft size penalty ranks)
@@ -239,9 +245,13 @@ For each sample point on several spherical shells, PocketField evaluates the int
 
 The Lennard-Jones repulsion is capped per atom pair at `+--vdw-cap` kcal/mol (default 20, `0` disables). The raw 12-6 wall reaches ~10⁷ kcal/mol at grid points inside a pocket atom; the cap bounds that region (zero gradient inside it) while leaving the attractive well and the 50 kcal/mol field-score normalisation untouched, so candidate scores are unchanged. Electrostatics use a constant `--dielectric` (default 20).
 
+**Directional H-bonds (`--hbond-directional`, off by default).** PDB hydrogens are dropped at parse, so donor/lone-pair directions are estimated from heavy atoms only: backbone N (`−unit(N→CA + N→C_prev)`), backbone O (`O→C`), ASN/GLN amide carbonyl, LYS NZ, the three ARG guanidinium N, and named His tautomers (HID/HIE/HIP, protonated ring N). Rotors get a small direction *set*: hydroxyl H at six azimuths 109.5° from O→C (Tyr restricted to ±30° of the ring plane), and carboxylates two in-plane lone pairs at ±60° from the outward C→O axis (pointing away from the carbon). Generic `HIS`, Met/Cys sulfur, and HETATM stay isotropic — no heavy-atom-derivable orientation. For each probe–atom pair the best-aligned direction of the set is used and the Gaussian H-bond well is scaled by `clip((cosθ − cos(cutoff)) / (1 − cos(cutoff)), 0, 1)`, so a probe within `--hbond-angle-cutoff` (default 60°) sees the full well and one on the wrong side sees none. LJ, Coulomb, hydrophobic, and gradients of the angular term are unaffected; with the flag off the field is bit-identical. The flag and cutoff are recorded in `metadata.json` (`hbond_directional`, `hbond_angle_cutoff`), and `--local-sectors` local evaluation reuses them — **rebuild the field** when toggling.
+
 ### Sectors
 
 The sphere is partitioned into approximately equal sectors. Each sector gets a best probe, best shell, field score, direction vector, and gradient-derived growth vector. Sectors are not the same as growth sites: when an anchor is spatially known, sectors are clustered around each anchor dummy exit vector.
+
+**Local cone sectors (`--local-sectors`, off by default).** Instead of assigning global build-plan sectors, `grow` samples the probe field at `dummy + r·dir` for directions inside the `--dummy-angle-cutoff` cone around each dummy exit vector and radii from `--local-radii`, scoring each direction by the mean of its lowest 25% energies across (probe, radius) — the same well-depth criterion used for global sectors. Output `dummy_sector_assignments.json` entries carry `"local": true` and pseudo ids `1000000 + anchor_map·1000 + rank`, so they cannot be confused with global sector ids. Because an anchored candidate's pose and score come from the anchor landmarks (not `request["direction"]`), this changes recorded angles/ordering only — in single mode every fragment is still enumerated; in bridge mode linkers are still ranked by span. Its payoff is as a direction prefilter for large libraries later. It requires `--anchor-structure` and the default `--drop-2d`, and is incompatible with `--reachable-sectors` and `--reference-ligand` (both key on global sector ids).
 
 ### Anchor
 
@@ -286,6 +296,16 @@ smiles
 [*:1]CC[*:2]
 [*:1]C(=O)N[*:2]
 ```
+
+**Per-branch fragment libraries (`--branch-fragments`).** A two-dummy anchor such as a stereocenter that carried two heavy substituents needs each branch grown from its own chemistry. `--branch-fragments` takes a JSON map of dummy map number → fragment library path:
+
+```json
+{"1": "aryl.csv", "2": "amide.csv"}
+```
+
+Each referenced library must use `[*:1]` dummies (validated at load). Under the default `--drop-2d` this applies to every anchor map, so single growth on map 1 only samples `aryl.csv` and map 2 only `amide.csv`; pair growth draws one fragment from each, filling both dummies in one molecule. Dummies absent from the map fall back to the shared `--fragment-library`. The union of all libraries supplies fragment-level features and 2D reference stats; per-dummy rankings under `--no-drop-2d` come from that dummy's own library. Unknown map keys are rejected.
+
+**Linker exit-vector geometry.** Alongside its span, each linker's attachment geometry is recorded: the angle between the mean inward directions at its two attachment atoms (averaged over non-dummy heavy neighbours, so ring attachments are handled). The angle is sign-invariant: a para-phenylene is ≈ 180° (linear), meta ≈ 120° (bent), ortho ≈ 60°. Bridge candidate records expose it as `linker_geometry.exit_angle_mean/min/max` (300 K conformer envelope), next to `target_span`/`linker_span`/`span_error`. These are **metadata only** — no ranking or filtering consumes them. Span and angle samples cache in `<linker-library>.spans.v3.json` keyed by `smiles||conformers`; an existing `.spans.v2.json` still loads (spans only, angles stay `None` until the linker is re-embedded).
 
 ### Bridge mode
 

@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from pocketfield.attention import cross_attention_refine
+from pocketfield.field import evaluate_points
 from pocketfield.io import write_json
 
 from pocketfield.assembly import (
@@ -55,6 +56,7 @@ from pocketfield.geometry import (
     _fit_to_coord_map,
     _linker_anchor_mapping,
     _linker_attachment_coord_map,
+    _local_sector_assignments,
     _reference_occupied_sectors,
 )
 from pocketfield.growth import (
@@ -70,6 +72,8 @@ from pocketfield.library import (
     load_fragments,
     load_linkers,
 )
+from pocketfield.probes import Probe
+from pocketfield.sphere import parse_float_list
 from pocketfield.scoring import (
     _dedupe_scored_candidates,
     _record_rejection,
@@ -118,6 +122,10 @@ def grow_candidates(
     drop_2d: bool = True,
     reachable_sectors: bool = False,
     reachable_angle: float = 30.0,
+    local_sectors: bool = False,
+    local_directions: int = 64,
+    local_radii: str = "1.5,2.5,3.5,4.5",
+    branch_fragments: str | Path | None = None,
     feature_log: str | Path | None = None,
 ) -> dict[str, Any]:
     try:
@@ -169,6 +177,33 @@ def grow_candidates(
     field_ranges = np.full_like(field_mins, field_cap)
     fragments = load_fragments(fragment_library)
     _validate_fragment_library(Chem, fragments)
+
+    # Per-dummy fragment sets. ``--branch-fragments`` is a JSON map of dummy
+    # map number -> fragment library path; a listed dummy grows only its own
+    # library, unlisted dummies fall back to the shared library. The union is
+    # used for reference screening / 2D features so those see every candidate.
+    branch_libs: dict[int, list[Any]] = {}
+    if branch_fragments is not None:
+        spec = json.loads(Path(branch_fragments).read_text(encoding="utf-8"))
+        if not isinstance(spec, dict):
+            raise ValueError("--branch-fragments must be a JSON object mapping map number to library path.")
+        for key, lib_path in spec.items():
+            lib = load_fragments(lib_path)
+            _validate_fragment_library(Chem, lib)
+            branch_libs[int(key)] = lib
+        unknown = set(branch_libs) - set(anchor_maps)
+        if unknown:
+            raise ValueError(
+                f"--branch-fragments references dummy map(s) {sorted(unknown)} "
+                f"not present in the anchor {sorted(anchor_maps)}."
+            )
+        merged = {frag.name: frag for frag in fragments}
+        for lib in branch_libs.values():
+            for frag in lib:
+                merged.setdefault(frag.name, frag)
+        fragments_union = list(merged.values())
+    else:
+        fragments_union = fragments
     if connect_anchor_dummies:
         linkers = load_linkers(linker_library)
         _validate_linker_library(Chem, linkers)
@@ -204,9 +239,18 @@ def grow_candidates(
             pocket_atoms=pocket_atoms,
             center=center,
         )
-        fragment_features = _fragment_features(Chem, fragments)
+        fragment_features = _fragment_features(Chem, fragments_union)
         linker_features = _linker_features(Chem, linkers) if connect_anchor_dummies else {}
         fragment_rankings, sector_stats = _rank_fragments_by_sector(sector_coefficients, fragment_features)
+        fragment_rankings_by_map: dict[int, dict[int, list[dict[str, Any]]]] = {}
+        sector_stats_by_map: dict[int, dict[int, dict[str, float]]] = {}
+        for branch_map, branch_lib in branch_libs.items():
+            branch_features = _fragment_features(Chem, branch_lib)
+            branch_rankings, branch_stats = _rank_fragments_by_sector(
+                sector_coefficients, branch_features
+            )
+            fragment_rankings_by_map[branch_map] = branch_rankings
+            sector_stats_by_map[branch_map] = branch_stats
         linker_rankings = (
             _rank_linkers_by_sector(sector_coefficients, linker_features)
             if connect_anchor_dummies
@@ -217,30 +261,79 @@ def grow_candidates(
         # 2D feature extraction/ranking is skipped. Only reference screening
         # (--reference-ligand) still needs fragment vectors.
         sector_coefficients = {}
-        fragment_features = _fragment_features(Chem, fragments) if reference_ligand is not None else {}
+        fragment_features = _fragment_features(Chem, fragments_union) if reference_ligand is not None else {}
         linker_features = {}
         fragment_rankings = {}
         linker_rankings = {}
         sector_stats = {}
+        fragment_rankings_by_map = {}
+        sector_stats_by_map = {}
 
     # ── Dummy-sector assignments (geometry only; cross-attention needs co-occupancy) ──
-    if reachable_sectors:
-        # Consider every sector within a tight cone of each dummy's exit vector,
-        # ranked by field well-depth — not just the plan's top-N sectors.
-        assignment_geometry = _all_sector_geometry(energies, sector_ids, sector_centers)
-        assignment_angle = reachable_angle
+    if local_sectors:
+        # Local pseudo-sector ids are not global sector ids, so anything keyed on
+        # the latter (2D match, reference screening, reachable sector geometry)
+        # is incompatible. Anchored poses ignore request direction, so single
+        # mode is unaffected beyond recorded angles; bridge mode still ranks
+        # linkers by span.
+        if anchor_structure is None:
+            raise ValueError("--local-sectors requires --anchor-structure.")
+        if not drop_2d:
+            raise ValueError("--local-sectors requires --drop-2d (the default).")
+        if reachable_sectors:
+            raise ValueError("--local-sectors cannot be combined with --reachable-sectors.")
+        if reference_ligand is not None:
+            raise ValueError("--local-sectors cannot be combined with --reference-ligand.")
+        metadata_probes = [Probe.from_json(item) for item in metadata.get("probes", [])]
+        if not metadata_probes:
+            raise ValueError("--local-sectors requires probe metadata in metadata.json.")
+        dielectric = float(metadata.get("dielectric", 20.0))
+        vdw_cap = float(metadata.get("vdw_cap", 20.0))
+        # Match the field that was actually built: metadata carries both the
+        # directional flag and the per-atom direction sets.
+        directional = bool(metadata.get("hbond_directional", False))
+        hbond_angle_cutoff = float(metadata.get("hbond_angle_cutoff", 60.0))
+
+        def _evaluate_local(points: np.ndarray) -> np.ndarray:
+            return evaluate_points(
+                pocket_atoms,
+                points,
+                metadata_probes,
+                dielectric,
+                vdw_cap,
+                directional=directional,
+                hbond_angle_cutoff=hbond_angle_cutoff,
+            )
+
+        dummy_sectors = _local_sector_assignments(
+            Chem=Chem,
+            anchor_structure=anchor_structure,
+            anchor_maps=anchor_maps,
+            center=center,
+            evaluate=_evaluate_local,
+            radii=parse_float_list(local_radii),
+            directions_per_dummy=local_directions,
+            angle_cutoff=dummy_angle_cutoff,
+            sectors_per_dummy=sectors_per_dummy,
+        )
     else:
-        assignment_geometry = sector_geometry
-        assignment_angle = dummy_angle_cutoff
-    dummy_sectors = _dummy_sector_assignments(
-        Chem=Chem,
-        anchor_structure=anchor_structure,
-        anchor_maps=anchor_maps,
-        center=center,
-        sector_coefficients=assignment_geometry,
-        sectors_per_dummy=sectors_per_dummy,
-        angle_cutoff=assignment_angle,
-    )
+        if reachable_sectors:
+            # Consider every sector within a tight cone of each dummy's exit vector,
+            # ranked by field well-depth — not just the plan's top-N sectors.
+            assignment_geometry = _all_sector_geometry(energies, sector_ids, sector_centers)
+            assignment_angle = reachable_angle
+        else:
+            assignment_geometry = sector_geometry
+            assignment_angle = dummy_angle_cutoff
+        dummy_sectors = _dummy_sector_assignments(
+            Chem=Chem,
+            anchor_structure=anchor_structure,
+            anchor_maps=anchor_maps,
+            center=center,
+            sector_coefficients=assignment_geometry,
+            sectors_per_dummy=sectors_per_dummy,
+            angle_cutoff=assignment_angle,
+        )
     # Build co-assignment map and collect assigned sector IDs.
     # Only sectors assigned to at least one dummy host fragments;
     # unassigned sectors are noise in both ranking and cross-attention.
@@ -370,6 +463,9 @@ def grow_candidates(
         sector_stats=sector_stats,
         random_seed=random_seed,
         drop_2d=drop_2d,
+        fragments_by_map=branch_libs,
+        fragment_rankings_by_map=fragment_rankings_by_map,
+        sector_stats_by_map=sector_stats_by_map,
     )
     candidates = []
     attempted = 0
@@ -436,6 +532,9 @@ def grow_candidates(
                 "target_span": geom.get("target_span"),
                 "linker_span": geom.get("linker_span"),
                 "span_error": geom.get("span_error"),
+                "exit_angle_mean": geom.get("exit_angle_mean"),
+                "exit_angle_min": geom.get("exit_angle_min"),
+                "exit_angle_max": geom.get("exit_angle_max"),
             }
             feat_row.update(_linker_2d_features(Chem, link.smiles))
         try:

@@ -13,6 +13,45 @@ from pocketfield.cli import main
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _pdb_line(
+    serial: int, name: str, residue: str, residue_id: int, coord, element: str
+) -> str:
+    x, y, z = coord
+    base = (
+        f"ATOM  {serial:5d} {name:<4s} {residue:>3s} A{residue_id:4d}    "
+        f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00"
+    )
+    return base.ljust(76) + f"{element:>2s}" + "\n"
+
+
+def _make_atom(
+    name: str,
+    residue: str,
+    element: str,
+    coord,
+    residue_id: int = 1,
+    chain: str = "A",
+):
+    from pocketfield.atoms import ATOM_EPSILON, VDW_RADII, Atom
+
+    return Atom(
+        serial=0,
+        name=name,
+        residue=residue,
+        chain=chain,
+        residue_id=residue_id,
+        element=element,
+        coord=np.asarray(coord, dtype=np.float64),
+        radius=VDW_RADII.get(element, 1.70),
+        epsilon=ATOM_EPSILON.get(element, 0.10),
+        charge=0.0,
+        donor=True,
+        acceptor=True,
+        hydrophobic=False,
+        aromatic=False,
+    )
+
+
 class PocketFieldSmokeTest(unittest.TestCase):
     def test_build_outputs_field_and_growth_plan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -49,6 +88,78 @@ class PocketFieldSmokeTest(unittest.TestCase):
             meta = json.loads((Path(tmp) / "metadata.json").read_text())
             self.assertEqual(meta["vdw_cap"], 20.0)
 
+    def test_build_directional_hbond_records_directions_and_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            protein = Path(tmp) / "hbond_sites.pdb"
+            protein.write_text(
+                "".join(
+                    _pdb_line(serial, name, residue, residue_id, coord, element)
+                    for serial, (name, residue, residue_id, coord, element) in enumerate(
+                        [
+                            ("CE", "LYS", 1, (0.0, 0.0, 0.0), "C"),
+                            ("NZ", "LYS", 1, (1.49, 0.0, 0.0), "N"),
+                            ("CG", "ASP", 2, (5.0, 0.0, 0.0), "C"),
+                            ("OD1", "ASP", 2, (6.25, 0.0, 0.0), "O"),
+                            ("OD2", "ASP", 2, (4.375, 1.0825, 0.0), "O"),
+                        ],
+                        start=1,
+                    )
+                )
+            )
+            default_dir = Path(tmp) / "default"
+            directional_dir = Path(tmp) / "directional"
+            common = [
+                "build",
+                "--protein",
+                str(protein),
+                "--center",
+                "2.5,0,0",
+                "--samples",
+                "64",
+                "--sectors",
+                "12",
+                "--shells",
+                "2.5,3.5",
+                "--top-k",
+                "3",
+            ]
+            self.assertEqual(main([*common, "--out-dir", str(default_dir)]), 0)
+            self.assertEqual(
+                main(
+                    [
+                        *common,
+                        "--out-dir",
+                        str(directional_dir),
+                        "--hbond-directional",
+                        "--hbond-angle-cutoff",
+                        "55",
+                    ]
+                ),
+                0,
+            )
+
+            default_meta = json.loads((default_dir / "metadata.json").read_text())
+            self.assertFalse(default_meta["hbond_directional"])
+            self.assertEqual(default_meta["hbond_angle_cutoff"], 60.0)
+            self.assertFalse(
+                any(
+                    "donor_dirs" in atom or "acceptor_dirs" in atom
+                    for atom in default_meta["pocket_atoms"]
+                )
+            )
+
+            directional_meta = json.loads((directional_dir / "metadata.json").read_text())
+            self.assertTrue(directional_meta["hbond_directional"])
+            self.assertEqual(directional_meta["hbond_angle_cutoff"], 55.0)
+            by_name = {atom["name"]: atom for atom in directional_meta["pocket_atoms"]}
+            self.assertIn("donor_dirs", by_name["NZ"])
+            self.assertIn("acceptor_dirs", by_name["OD1"])
+            self.assertIn("acceptor_dirs", by_name["OD2"])
+            # The two carboxylate lone pairs are in the OD1-CG-OD2 plane (z=0).
+            self.assertTrue(
+                all(abs(direction[2]) < 1e-6 for direction in by_name["OD1"]["acceptor_dirs"])
+            )
+
     def test_vdw_cap_bounds_repulsion_without_touching_well(self) -> None:
         from pocketfield.atoms import Atom
         from pocketfield.field import compute_field
@@ -69,6 +180,300 @@ class PocketFieldSmokeTest(unittest.TestCase):
         e_well_hard, _ = compute_field([atom], well, probes, vdw_cap=0.0)
         e_well_cap, _ = compute_field([atom], well, probes, vdw_cap=20.0)
         self.assertAlmostEqual(e_well_hard[0, 0, 0], e_well_cap[0, 0, 0], places=9)
+
+    def test_directional_hbond_gates_well_by_probe_angle(self) -> None:
+        from dataclasses import replace
+
+        from pocketfield.field import compute_field
+        from pocketfield.probes import get_probes
+
+        distance = 1.52 + 1.55 + 0.15  # Gaussian well centre for a donor N
+        atom = replace(
+            _make_atom("N", "ALA", "N", [0.0, 0.0, 0.0]),
+            donor_dirs=np.array([[0.0, 0.0, 1.0]]),
+        )
+        probe = get_probes("hbond_acceptor")[0]
+        points = np.array([[[0.0, 0.0, distance], [distance, 0.0, 0.0], [0.0, 0.0, -distance]]])
+        isotropic, _ = compute_field([atom], points, [probe])
+        directional, _ = compute_field([atom], points, [probe], directional=True)
+        # Aligned with the donor H: the well is fully open, identical to isotropic.
+        self.assertAlmostEqual(directional[0, 0, 0], isotropic[0, 0, 0], places=9)
+        # Perpendicular and opposite: the H-bond well is closed; only the
+        # direction-independent LJ remains, so both equal each other and exceed
+        # the aligned (more negative) isotropic energy.
+        self.assertGreater(directional[0, 0, 1], isotropic[0, 0, 1])
+        self.assertGreater(directional[0, 0, 2], isotropic[0, 0, 2])
+        self.assertAlmostEqual(directional[0, 0, 1], directional[0, 0, 2], places=9)
+
+    def test_directional_hbond_uses_best_rotamer_direction(self) -> None:
+        from dataclasses import replace
+
+        from pocketfield.field import compute_field
+        from pocketfield.probes import get_probes
+
+        distance = 1.52 + 1.55 + 0.15
+        atom = replace(
+            _make_atom("N", "ALA", "N", [0.0, 0.0, 0.0]),
+            donor_dirs=np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]),
+        )
+        probe = get_probes("hbond_acceptor")[0]
+        points = np.array([[[0.0, 0.0, distance], [distance, 0.0, 0.0]]])
+        isotropic, _ = compute_field([atom], points, [probe])
+        directional, _ = compute_field([atom], points, [probe], directional=True)
+        # Each probe sits on one of the two candidate directions, so the best
+        # alignment opens the well fully in both cases.
+        self.assertAlmostEqual(directional[0, 0, 0], isotropic[0, 0, 0], places=9)
+        self.assertAlmostEqual(directional[0, 0, 1], isotropic[0, 0, 1], places=9)
+
+    def test_directional_hbond_flag_is_inert_without_directions(self) -> None:
+        from pocketfield.atoms import Atom
+        from pocketfield.field import compute_field
+        from pocketfield.probes import get_probes
+
+        atom = Atom(1, "CA", "ALA", "A", 1, "C", np.zeros(3), 1.70, 0.08, 0.0,
+                    False, False, True, False)
+        points = np.array([[[2.0, 0.0, 0.0], [0.0, 3.2, 0.0]]])
+        probes = get_probes("hbond_donor,hbond_acceptor,hydrophobic")
+        plain_e, plain_g = compute_field([atom], points, probes)
+        flag_e, flag_g = compute_field([atom], points, probes, directional=True)
+        np.testing.assert_array_equal(plain_e, flag_e)
+        np.testing.assert_array_equal(plain_g, flag_g)
+
+    def test_atom_json_round_trip_preserves_directions(self) -> None:
+        from dataclasses import replace
+
+        atom = _make_atom("OG", "SER", "O", [0.0, 0.0, 0.0])
+        filled = replace(
+            atom,
+            donor_dirs=np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]),
+            acceptor_dirs=np.array([[-1.0, 0.0, 0.0]]),
+        )
+        self.assertNotIn("donor_dirs", atom.to_json())
+        payload = filled.to_json()
+        self.assertIn("donor_dirs", payload)
+        restored = atom.__class__.from_json(payload)
+        np.testing.assert_allclose(restored.donor_dirs, filled.donor_dirs)
+        np.testing.assert_allclose(restored.acceptor_dirs, filled.acceptor_dirs)
+        self.assertAlmostEqual(restored.epsilon, filled.epsilon)
+
+    def test_estimate_hbond_directions_for_synthetic_sites(self) -> None:
+        from pocketfield.atoms import estimate_hbond_directions
+
+        # Backbone: residue 1 carbonyl C, residue 2 N/CA/C=O.
+        atoms = [
+            _make_atom("C", "ALA", "C", [0.0, 0.0, 0.0], residue_id=1),
+            _make_atom("N", "ALA", "N", [1.33, 0.0, 0.0], residue_id=2),
+            _make_atom("CA", "ALA", "C", [1.33, 1.45, 0.0], residue_id=2),
+            _make_atom("C", "ALA", "C", [2.76, 1.45, 0.0], residue_id=2),
+            _make_atom("O", "ALA", "O", [2.76, 1.45, -1.23], residue_id=2),
+        ]
+        estimated = estimate_hbond_directions(atoms)
+        n_dirs = estimated[1].donor_dirs
+        self.assertIsNotNone(n_dirs)
+        np.testing.assert_allclose(
+            n_dirs[0], np.array([0.7071, -0.7071, 0.0]), atol=1e-3
+        )
+        o_dirs = estimated[4].acceptor_dirs
+        self.assertIsNotNone(o_dirs)
+        np.testing.assert_allclose(o_dirs[0], np.array([0.0, 0.0, -1.0]), atol=1e-6)
+
+        # Serine hydroxyl: six H positions at 109.5 degrees from O->C.
+        ser = estimate_hbond_directions(
+            [
+                _make_atom("CB", "SER", "C", [1.43, 0.0, 0.0]),
+                _make_atom("OG", "SER", "O", [0.0, 0.0, 0.0]),
+            ]
+        )
+        hydroxyl = ser[1].donor_dirs
+        self.assertEqual(hydroxyl.shape, (6, 3))
+        axis = np.array([1.0, 0.0, 0.0])
+        cosines = hydroxyl @ axis
+        np.testing.assert_allclose(cosines, np.full(6, np.cos(np.radians(109.5))), atol=1e-6)
+
+        # Tyrosine restricts the hydroxyl to near the ring plane.
+        ring = [
+            ("CZ", [1.4, 0.0, 0.0]),
+            ("CG", [0.7, 1.212, 0.0]),
+            ("CE1", [-0.7, 1.212, 0.0]),
+            ("CD1", [-1.4, 0.0, 0.0]),
+            ("CD2", [-0.7, -1.212, 0.0]),
+            ("CE2", [0.7, -1.212, 0.0]),
+        ]
+        tyr_atoms = [_make_atom(name, "TYR", "C", coord) for name, coord in ring]
+        tyr_atoms.append(_make_atom("OH", "TYR", "O", [2.76, 0.0, 0.0]))
+        tyr = estimate_hbond_directions(tyr_atoms)
+        tyr_dirs = tyr[-1].donor_dirs
+        self.assertIsNotNone(tyr_dirs)
+        self.assertLessEqual(tyr_dirs.shape[0], 6)
+        # The ring lies in the xy plane, so every kept direction stays near z=0.
+        self.assertLessEqual(float(np.abs(tyr_dirs[:, 2]).max()), np.sin(np.radians(30.0)) + 1e-6)
+
+        # Carboxylate: two in-plane lone pairs at +/-60 degrees from the
+        # outward C->O axis (they point away from the carbon).
+        asp = [
+            _make_atom("CG", "ASP", "C", [0.0, 0.0, 0.0]),
+            _make_atom("OD1", "ASP", "O", [1.25, 0.0, 0.0]),
+            _make_atom("OD2", "ASP", "O", [-0.625, 1.0825, 0.0]),
+        ]
+        asp_estimated = estimate_hbond_directions(asp)
+        lone_pairs = asp_estimated[1].acceptor_dirs
+        self.assertEqual(lone_pairs.shape, (2, 3))
+        np.testing.assert_allclose(lone_pairs[:, 0], np.full(2, 0.5), atol=1e-6)
+        np.testing.assert_allclose(lone_pairs[:, 2], np.zeros(2), atol=1e-9)
+
+        # Generic HIS and methionine sulfur stay isotropic.
+        his = estimate_hbond_directions(
+            [
+                _make_atom("CG", "HIS", "C", [0.0, 1.4, 0.0]),
+                _make_atom("ND1", "HIS", "N", [0.0, 0.0, 0.0]),
+                _make_atom("CE1", "HIS", "C", [1.3, -0.4, 0.0]),
+            ]
+        )
+        self.assertIsNone(his[1].donor_dirs)
+        met = estimate_hbond_directions(
+            [
+                _make_atom("CG", "MET", "C", [1.8, 0.0, 0.0]),
+                _make_atom("SD", "MET", "S", [0.0, 0.0, 0.0]),
+            ]
+        )
+        self.assertIsNone(met[1].donor_dirs)
+        self.assertIsNone(met[1].acceptor_dirs)
+
+        # A HETATM ligand using the generic names O/C is not a backbone carbonyl.
+        ligand = estimate_hbond_directions(
+            [
+                _make_atom("C", "LIG", "C", [1.23, 0.0, 0.0]),
+                _make_atom("O", "LIG", "O", [0.0, 0.0, 0.0]),
+            ]
+        )
+        self.assertIsNone(ligand[1].acceptor_dirs)
+
+        # HID protonates ND1; HIE does not (it protonates NE2).
+        hid = estimate_hbond_directions(
+            [
+                _make_atom("CG", "HID", "C", [0.0, 1.4, 0.0]),
+                _make_atom("ND1", "HID", "N", [0.0, 0.0, 0.0]),
+                _make_atom("CE1", "HID", "C", [1.3, -0.4, 0.0]),
+            ]
+        )
+        self.assertIsNotNone(hid[1].donor_dirs)
+        hie = estimate_hbond_directions(
+            [
+                _make_atom("CG", "HIE", "C", [0.0, 1.4, 0.0]),
+                _make_atom("ND1", "HIE", "N", [0.0, 0.0, 0.0]),
+                _make_atom("CE1", "HIE", "C", [1.3, -0.4, 0.0]),
+            ]
+        )
+        self.assertIsNone(hie[1].donor_dirs)
+
+    def test_linker_exit_angles_classify_attachment_geometry(self) -> None:
+        try:
+            from rdkit import Chem  # noqa: F401
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+
+        from types import SimpleNamespace
+
+        from pocketfield.growth import _sample_linker_geometry, _sample_linker_spans
+
+        previous = getattr(_sample_linker_spans, "_cache", None)
+        try:
+            cases = {
+                "[*:1]c1ccc([*:2])cc1": (170.0, 180.0),  # para: linear
+                "[*:1]c1cccc([*:2])c1": (100.0, 140.0),  # meta: bent
+                "[*:1]c1ccccc1[*:2]": (40.0, 80.0),      # ortho: sharp
+            }
+            for smiles, (low, high) in cases.items():
+                setattr(_sample_linker_spans, "_cache", {})
+                spans, angles = _sample_linker_geometry(
+                    Chem, SimpleNamespace(smiles=smiles), 4
+                )
+                self.assertTrue(spans)
+                self.assertIsNotNone(angles)
+                self.assertTrue(angles)
+                mean_angle = float(np.mean(angles))
+                self.assertGreaterEqual(mean_angle, low)
+                self.assertLessEqual(mean_angle, high)
+        finally:
+            if previous is None:
+                if hasattr(_sample_linker_spans, "_cache"):
+                    delattr(_sample_linker_spans, "_cache")
+            else:
+                setattr(_sample_linker_spans, "_cache", previous)
+
+    def test_linker_geometry_cache_hit_skips_embedding(self) -> None:
+        from types import SimpleNamespace
+
+        from pocketfield.growth import _sample_linker_geometry, _sample_linker_spans
+
+        previous = getattr(_sample_linker_spans, "_cache", None)
+        try:
+            # A cache entry keyed (smiles, conformers) must be served without
+            # touching RDKit (Chem=None would fail if it tried to embed).
+            setattr(
+                _sample_linker_spans,
+                "_cache",
+                {("CC", 1): {"spans": [3.5], "exit_angles": None}},
+            )
+            spans, angles = _sample_linker_geometry(None, SimpleNamespace(smiles="CC"), 1)
+            self.assertEqual(spans, [3.5])
+            self.assertIsNone(angles)
+        finally:
+            if previous is None:
+                if hasattr(_sample_linker_spans, "_cache"):
+                    delattr(_sample_linker_spans, "_cache")
+            else:
+                setattr(_sample_linker_spans, "_cache", previous)
+
+    def test_cone_directions_stay_within_cutoff_and_are_deterministic(self) -> None:
+        from pocketfield.sphere import cone_directions
+
+        axis = np.array([0.0, 0.0, 1.0])
+        cutoff = 35.0
+        first = cone_directions(axis, cutoff, 24)
+        second = cone_directions(axis, cutoff, 24)
+        np.testing.assert_allclose(first, second)
+        self.assertEqual(first.shape, (24, 3))
+        np.testing.assert_allclose(np.linalg.norm(first, axis=1), np.ones(24), atol=1e-9)
+        angles = np.degrees(np.arccos(np.clip(first @ axis, -1.0, 1.0)))
+        self.assertLessEqual(float(angles.max()), cutoff + 1e-6)
+        self.assertAlmostEqual(float(angles.min()), 0.0, places=6)
+
+    def test_local_sector_assignments_pseudo_ids_when_rdkit_available(self) -> None:
+        try:
+            from rdkit import Chem  # noqa: F401
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+
+        from pocketfield.geometry import LOCAL_SECTOR_ID_BASE, _local_sector_assignments
+
+        def evaluate(points: np.ndarray) -> np.ndarray:
+            return np.zeros((2, points.shape[0]), dtype=np.float64)
+
+        assignments = _local_sector_assignments(
+            Chem=Chem,
+            anchor_structure=ROOT / "examples" / "anchor_dummy.sdf",
+            anchor_maps=[1, 2, 3, 4],
+            center=np.zeros(3),
+            evaluate=evaluate,
+            radii=[1.5, 2.5],
+            directions_per_dummy=8,
+            angle_cutoff=30.0,
+            sectors_per_dummy=3,
+        )
+        self.assertEqual(sorted(assignments), [1, 2, 3, 4])
+        ids: list[int] = []
+        for anchor_map, sectors in assignments.items():
+            self.assertEqual(len(sectors), 3)
+            for rank, sector in enumerate(sectors):
+                self.assertTrue(sector["local"])
+                self.assertLessEqual(sector["angle_deg"], 30.0 + 1e-6)
+                self.assertEqual(
+                    sector["sector_id"],
+                    LOCAL_SECTOR_ID_BASE + anchor_map * 1000 + rank,
+                )
+                ids.append(sector["sector_id"])
+        self.assertEqual(len(ids), len(set(ids)))
 
     def test_grow_outputs_rdkit_candidates_when_rdkit_available(self) -> None:
         try:
@@ -443,6 +848,88 @@ class PocketFieldSmokeTest(unittest.TestCase):
             )
             self.assertAlmostEqual(cand["score"], expected, places=6)
 
+    def test_grow_local_sectors_emit_pseudo_assignments_when_rdkit_available(self) -> None:
+        try:
+            import rdkit  # noqa: F401
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = Path(tmp) / "build"
+            grow_dir = Path(tmp) / "grow"
+            self.assertEqual(
+                main(
+                    [
+                        "build",
+                        "--protein",
+                        str(ROOT / "examples" / "tiny_receptor.pdb"),
+                        "--ligand",
+                        str(ROOT / "examples" / "tiny_ligand.pdb"),
+                        "--out-dir",
+                        str(build_dir),
+                        "--samples",
+                        "64",
+                        "--sectors",
+                        "12",
+                        "--shells",
+                        "2.5,3.5",
+                        "--top-k",
+                        "6",
+                    ]
+                ),
+                0,
+            )
+            common = [
+                "--field",
+                str(build_dir / "field.npz"),
+                "--plan",
+                str(build_dir / "growth_plan.json"),
+                "--metadata",
+                str(build_dir / "metadata.json"),
+                "--out-dir",
+                str(grow_dir),
+                "--sectors-per-dummy",
+                "2",
+                "--max-candidates",
+                "4",
+                "--top-sectors",
+                "4",
+                "--fragments-per-sector",
+                "2",
+                "--max-clash-score",
+                "1000",
+                "--max-clash-atom",
+                "1000",
+                "--max-field-score",
+                "10000",
+            ]
+            # Missing --anchor-structure is rejected.
+            self.assertEqual(main(["grow", *common, "--local-sectors"]), 2)
+            self.assertEqual(
+                main(
+                    [
+                        "grow",
+                        *common,
+                        "--anchor-structure",
+                        str(ROOT / "examples" / "anchor_dummy.sdf"),
+                        "--local-sectors",
+                        "--local-directions",
+                        "8",
+                    ]
+                ),
+                0,
+            )
+            assignments = json.loads(
+                (grow_dir / "dummy_sector_assignments.json").read_text()
+            )
+            self.assertGreaterEqual(len(assignments["assignments"]), 4)
+            for assignment in assignments["assignments"]:
+                for sector in assignment["sectors"]:
+                    self.assertTrue(sector["local"])
+                    self.assertGreaterEqual(sector["sector_id"], 1_000_000)
+            candidates = json.loads((grow_dir / "candidates.json").read_text())
+            self.assertGreater(candidates["candidate_count"], 0)
+
     def test_grow_accepts_disconnected_mapped_anchor_when_rdkit_available(self) -> None:
         try:
             import rdkit  # noqa: F401
@@ -676,6 +1163,11 @@ class PocketFieldSmokeTest(unittest.TestCase):
             self.assertIsNotNone(linker_geometry)
             self.assertIn("fit_rmsd", linker_geometry)
             self.assertIsInstance(linker_geometry["fit_rmsd"], (int, float))
+            self.assertIn("exit_angle_mean", linker_geometry)
+            self.assertTrue(
+                linker_geometry["exit_angle_mean"] is None
+                or isinstance(linker_geometry["exit_angle_mean"], (int, float))
+            )
 
     def test_bridge_mode_max_linker_atoms_filters_large_linkers_when_rdkit_available(self) -> None:
         try:
@@ -1038,6 +1530,62 @@ class PocketFieldSmokeTest(unittest.TestCase):
                 ),
                 2,
             )
+
+    def test_per_branch_fragment_libraries_restrict_each_dummy(self) -> None:
+        from pocketfield.growth import _growth_requests
+        from pocketfield.library import Fragment
+
+        aryl = [Fragment("aryl_phenyl", "[*:1]c1ccccc1", ())]
+        amide = [Fragment("amide_thiazole", "[*:1]C(=O)Nc1nccs1", ())]
+        shared = [Fragment("shared_methyl", "[*:1]C", ())]
+        dummy_sectors = {
+            1: [{"sector_id": 10, "direction": [1.0, 0.0, 0.0], "angle_deg": 0.0}],
+            2: [{"sector_id": 11, "direction": [-1.0, 0.0, 0.0], "angle_deg": 0.0}],
+        }
+
+        def run(fragments_by_map):
+            return _growth_requests(
+                plan={},
+                fragment_rankings={},
+                linker_rankings={},
+                dummy_sectors=dummy_sectors,
+                top_sectors=1,
+                fragments_per_sector=4,
+                growth_depth=1,
+                request_limit=50,
+                include_pairs=False,
+                connect_anchor_dummies=False,
+                anchor_pose=None,
+                linker_distance_tolerance=1.0,
+                linker_conformers=1,
+                Chem=None,
+                anchor_maps=[1, 2],
+                sector_stats={},
+                random_seed=0,
+                fragments=shared,
+                linkers=[],
+                drop_2d=True,
+                fragments_by_map=fragments_by_map,
+            )
+
+        def map_to_names(requests):
+            names: dict[int, set[str]] = {}
+            for req in requests:
+                self.assertEqual(req["mode"], "single")
+                (attachment,) = req["attachments"]
+                names.setdefault(attachment["map"], set()).add(
+                    attachment["fragment"].name
+                )
+            return names
+
+        branched = map_to_names(run({1: aryl, 2: amide}))
+        self.assertEqual(branched[1], {"aryl_phenyl"})
+        self.assertEqual(branched[2], {"amide_thiazole"})
+
+        # A dummy without an override falls back to the shared library.
+        fallback = map_to_names(run({1: aryl}))
+        self.assertEqual(fallback[1], {"aryl_phenyl"})
+        self.assertEqual(fallback[2], {"shared_methyl"})
 
 
 if __name__ == "__main__":

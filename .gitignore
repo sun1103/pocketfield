@@ -12,6 +12,7 @@ outputs/
 
 # Linker span conformer caches (runtime artifacts)
 *.spans.json
+*.spans.v*.json
 
 # Reference protein/field/grow data (large, supplied per-experiment)
 tests/6duk_*

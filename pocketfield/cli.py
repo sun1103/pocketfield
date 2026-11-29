@@ -8,7 +8,12 @@ from pathlib import Path
 import numpy as np
 
 from pocketfield import __version__
-from pocketfield.atoms import read_pdb_atoms, read_pdb_coordinates, select_pocket_atoms
+from pocketfield.atoms import (
+    estimate_hbond_directions,
+    read_pdb_atoms,
+    read_pdb_coordinates,
+    select_pocket_atoms,
+)
 from pocketfield.field import compute_field
 from pocketfield.io import write_json
 from pocketfield.plan import build_growth_plan
@@ -52,6 +57,10 @@ def build(args: argparse.Namespace) -> None:
     atoms = read_pdb_atoms(protein_path, include_hetatm=args.include_hetatm)
     if not atoms:
         raise ValueError(f"No protein atoms found in {protein_path}")
+    # Estimate directions over all parsed atoms so a pocket boundary atom can
+    # still see its full residue neighbourhood, then restrict to the pocket.
+    if args.hbond_directional:
+        atoms = estimate_hbond_directions(atoms)
     pocket_atoms = select_pocket_atoms(atoms, center, args.pocket_radius)
 
     directions = fibonacci_directions(args.samples)
@@ -63,6 +72,8 @@ def build(args: argparse.Namespace) -> None:
         probes=probes,
         dielectric=args.dielectric,
         vdw_cap=args.vdw_cap,
+        directional=args.hbond_directional,
+        hbond_angle_cutoff=args.hbond_angle_cutoff,
     )
 
     probe_names = [probe.name for probe in probes]
@@ -118,6 +129,8 @@ def build(args: argparse.Namespace) -> None:
             "sectors": args.sectors,
             "dielectric": args.dielectric,
             "vdw_cap": args.vdw_cap,
+            "hbond_directional": bool(args.hbond_directional),
+            "hbond_angle_cutoff": float(args.hbond_angle_cutoff),
             "probes": [probe.to_json() for probe in probes],
             "pocket_atom_count": len(pocket_atoms),
             "pocket_atoms": [atom.to_json() for atom in pocket_atoms],
@@ -175,6 +188,10 @@ def grow(args: argparse.Namespace) -> None:
         drop_2d=args.drop_2d,
         reachable_sectors=args.reachable_sectors,
         reachable_angle=args.reachable_angle,
+        local_sectors=args.local_sectors,
+        local_directions=args.local_directions,
+        local_radii=args.local_radii,
+        branch_fragments=args.branch_fragments,
     )
     out_dir = Path(args.out_dir)
     print(f"Wrote {out_dir / 'candidates.sdf'}")
@@ -202,6 +219,8 @@ def design(args: argparse.Namespace) -> None:
             top_k=args.top_k,
             neighbors_per_sector=args.neighbors_per_sector,
             anchor_radius=args.anchor_radius,
+            hbond_directional=args.hbond_directional,
+            hbond_angle_cutoff=args.hbond_angle_cutoff,
         )
     )
     grow(
@@ -246,6 +265,10 @@ def design(args: argparse.Namespace) -> None:
             drop_2d=args.drop_2d,
             reachable_sectors=args.reachable_sectors,
             reachable_angle=args.reachable_angle,
+            local_sectors=args.local_sectors,
+            local_directions=args.local_directions,
+            local_radii=args.local_radii,
+            branch_fragments=args.branch_fragments,
         )
     )
 
@@ -640,6 +663,23 @@ def _add_build_arguments(parser: argparse.ArgumentParser) -> None:
         default=1.5,
         help="Suggested central anchor radius recorded in growth_plan.json.",
     )
+    parser.add_argument(
+        "--hbond-directional",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gate H-bond wells by heavy-atom-estimated donor/lone-pair "
+        "directions (the best-aligned direction in each rotamer set is used). "
+        "Default off, which leaves the field bit-identical. Rebuild the field "
+        "when toggling.",
+    )
+    parser.add_argument(
+        "--hbond-angle-cutoff",
+        type=float,
+        default=60.0,
+        help="Cone half-angle (degrees) for --hbond-directional: a direction "
+        "within this angle of the probe is fully open, dropping to closed at "
+        "180 degrees.",
+    )
 
 
 def _add_grow_arguments(parser: argparse.ArgumentParser, include_inputs: bool = True) -> None:
@@ -748,6 +788,14 @@ def _add_grow_arguments(parser: argparse.ArgumentParser, include_inputs: bool = 
     parser.add_argument(
         "--fragment-library",
         help="Optional .json, .jsonl, or .csv fragment library. Only smiles is required.",
+    )
+    parser.add_argument(
+        "--branch-fragments",
+        help="Optional JSON file mapping a dummy map number to its own fragment "
+        "library path, e.g. {\"1\": \"aryl.csv\", \"2\": \"amide.csv\"}. A listed "
+        "dummy grows only that library; unlisted dummies use --fragment-library. "
+        "Each fragment needs one [*:1] attachment. Enables per-branch candidate "
+        "sets for a multi-dummy (e.g. two-branch) anchor.",
     )
     parser.add_argument(
         "--linker-library",
@@ -870,6 +918,28 @@ def _add_grow_arguments(parser: argparse.ArgumentParser, include_inputs: bool = 
         type=float,
         default=30.0,
         help="Angular cone (degrees) for --reachable-sectors dummy assignment.",
+    )
+    parser.add_argument(
+        "--local-sectors",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Sample the probe field in a cone around each dummy exit vector "
+        "and score those local directions, instead of assigning global "
+        "build-plan sectors. Requires --anchor-structure and --drop-2d; "
+        "sector ids in output are local pseudo ids (>= 1000000). Recorded "
+        "angles/ordering change; anchored candidate poses and scores do not.",
+    )
+    parser.add_argument(
+        "--local-directions",
+        type=int,
+        default=64,
+        help="Cone directions sampled per dummy under --local-sectors.",
+    )
+    parser.add_argument(
+        "--local-radii",
+        default="1.5,2.5,3.5,4.5",
+        help="Comma-separated radii (Angstrom) at which --local-sectors samples "
+        "the field along each cone direction.",
     )
     parser.add_argument(
         "--cross-attention-weight",

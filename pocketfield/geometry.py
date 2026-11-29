@@ -12,6 +12,10 @@ from typing import Any
 
 import numpy as np
 
+from pocketfield.sphere import cone_directions
+
+LOCAL_SECTOR_ID_BASE = 1_000_000
+
 
 def _read_anchor_structure(Chem: Any, path: str | Path) -> Any:
     source = Path(path)
@@ -360,6 +364,89 @@ def _dummy_sector_assignments(
             ranked.append(_sector_assignment(sector, angle_deg=angle, angular_score=angular_score))
         ranked.sort(key=lambda item: (item["angular_score"], item["sector_score"]))
         assignments[anchor_map] = ranked[: max(1, sectors_per_dummy)]
+
+    missing = [anchor_map for anchor_map in anchor_maps if anchor_map not in assignments]
+    if missing:
+        raise ValueError(f"--anchor-structure is missing dummy isotope/map labels for: {missing}")
+    return assignments
+
+
+def _local_sector_assignments(
+    Chem: Any,
+    anchor_structure: str | Path,
+    anchor_maps: list[int],
+    center: np.ndarray,
+    evaluate: Any,
+    radii: list[float],
+    directions_per_dummy: int,
+    angle_cutoff: float,
+    sectors_per_dummy: int,
+) -> dict[int, list[dict[str, Any]]]:
+    """Assign each dummy locally sampled cone directions instead of global sectors.
+
+    Samples the probe field at ``dummy + r * dir`` for directions inside the
+    cone of half-angle *angle_cutoff* around the dummy exit vector, and scores
+    each direction by the mean of its lowest 25% energies across (probe, radius)
+    — mirroring :func:`pocketfield.sectors.rank_single_sectors`. ``evaluate``
+    maps an ``(N, 3)`` point array to probe energies ``(n_probes, N)``.
+
+    Pseudo sector ids are offset by :data:`LOCAL_SECTOR_ID_BASE` so they cannot
+    collide with global sector ids.
+    """
+    mol = _read_anchor_structure(Chem, anchor_structure)
+    conf = mol.GetConformer()
+    radius_array = np.asarray(radii, dtype=np.float64)
+    if radius_array.size == 0 or np.any(radius_array <= 0):
+        raise ValueError("Local sector radii must be a non-empty list of positive values.")
+    assignments: dict[int, list[dict[str, Any]]] = {}
+    for dummy in [atom for atom in mol.GetAtoms() if atom.GetAtomicNum() == 0]:
+        anchor_map = dummy.GetIsotope() or dummy.GetAtomMapNum()
+        if anchor_map not in anchor_maps:
+            continue
+        neighbors = dummy.GetNeighbors()
+        if len(neighbors) != 1:
+            raise ValueError("Anchor dummy atoms in --anchor-structure must have exactly one neighbor.")
+        dummy_pos = np.asarray(list(conf.GetAtomPosition(dummy.GetIdx())), dtype=np.float64)
+        neighbor_pos = np.asarray(
+            list(conf.GetAtomPosition(neighbors[0].GetIdx())), dtype=np.float64
+        )
+        exit_vector = dummy_pos - neighbor_pos
+        norm = float(np.linalg.norm(exit_vector))
+        if norm < 1e-8:
+            exit_vector = dummy_pos - np.asarray(center, dtype=np.float64)
+            norm = float(np.linalg.norm(exit_vector))
+        if norm < 1e-8:
+            raise ValueError(f"Dummy {anchor_map} has no usable exit vector.")
+        exit_vector = exit_vector / norm
+
+        directions = cone_directions(exit_vector, angle_cutoff, max(1, directions_per_dummy))
+        cosine = np.clip(directions @ exit_vector, -1.0, 1.0)
+        angles = np.degrees(np.arccos(cosine))
+        points = dummy_pos[None, None, :] + radius_array[:, None, None] * directions[None, :, :]
+        energies = np.asarray(evaluate(points.reshape(-1, 3)), dtype=np.float64)
+        energy_grid = energies.reshape(energies.shape[0], radius_array.size, directions.shape[0])
+
+        ranked: list[dict[str, Any]] = []
+        for index in range(directions.shape[0]):
+            values = energy_grid[:, :, index].ravel()
+            q = max(1, int(np.ceil(values.size * 0.25)))
+            score = float(np.mean(np.partition(values, q - 1)[:q]))
+            angle = float(angles[index])
+            ranked.append(
+                {
+                    "sector_id": 0,
+                    "sector_score": score,
+                    "angle_deg": angle,
+                    "angular_score": angle / max(angle_cutoff, 1e-8),
+                    "direction": directions[index].tolist(),
+                    "local": True,
+                }
+            )
+        ranked.sort(key=lambda item: (item["sector_score"], item["angular_score"]))
+        selected = ranked[: max(1, sectors_per_dummy)]
+        for rank, item in enumerate(selected):
+            item["sector_id"] = LOCAL_SECTOR_ID_BASE + int(anchor_map) * 1000 + rank
+        assignments[anchor_map] = selected
 
     missing = [anchor_map for anchor_map in anchor_maps if anchor_map not in assignments]
     if missing:
