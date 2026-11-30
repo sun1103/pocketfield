@@ -29,6 +29,7 @@ from pocketfield.assembly import (
     _align_candidate_to_field,
     _assemble_molecule,
     _axis_angle,
+    _clear_attachment_double_bond_stereo,
     _count_bad_bonds,
     _formed_bond_disallowed,
     _strip_isotopes,
@@ -582,6 +583,7 @@ def grow_candidates(
                 accepted_patterns.append(pattern)
 
             mol3d = Chem.AddHs(mol)
+            _clear_attachment_double_bond_stereo(Chem, mol3d)
             # In anchored growth the docked anchor pose is identical across
             # candidates, so only the newly grown atoms are candidate-
             # discriminative. Score field fit and clash over those atoms

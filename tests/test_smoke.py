@@ -1302,6 +1302,49 @@ class PocketFieldSmokeTest(unittest.TestCase):
         self.assertTrue(_formed_bond_disallowed(_assembled("[*:1]N[*:2]")))
         self.assertFalse(_formed_bond_disallowed(_assembled("[*:1]C[*:2]")))
 
+    def test_clear_attachment_double_bond_stereo_when_rdkit_available(self) -> None:
+        try:
+            from rdkit import Chem
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+
+        from pocketfield.assembly import (
+            _assemble_molecule,
+            _clear_attachment_double_bond_stereo,
+        )
+
+        class _Fragment:
+            def __init__(self, smiles: str) -> None:
+                self.smiles = smiles
+                self.name = "frag"
+
+        def _assembled(fragment_smiles: str):
+            mol = _assemble_molecule(
+                Chem,
+                "c1ccccc1[*:1]",
+                [{"map": 1, "fragment": _Fragment(fragment_smiles)}],
+            )
+            return Chem.AddHs(mol)
+
+        def _double_bond_stereo(mol):
+            return [
+                b.GetStereo()
+                for b in mol.GetBonds()
+                if b.GetBondType() == Chem.BondType.DOUBLE
+            ]
+
+        # Stereo on the double bond touching the attachment must be cleared;
+        # leaving it makes RDKit's coordinate-map embedding segfault.
+        tied = _assembled("[*:1]/C=C/C")
+        self.assertIn(Chem.BondStereo.STEREOE, _double_bond_stereo(tied))
+        _clear_attachment_double_bond_stereo(Chem, tied)
+        self.assertEqual(_double_bond_stereo(tied), [Chem.BondStereo.STEREONONE])
+
+        # Stereo away from the attachment is preserved.
+        remote = _assembled("[*:1]CC/N=C/C")
+        _clear_attachment_double_bond_stereo(Chem, remote)
+        self.assertIn(Chem.BondStereo.STEREOE, _double_bond_stereo(remote))
+
     def test_anchor_frozen_indices_relaxes_connection_neighborhood_when_rdkit_available(self) -> None:
         try:
             from rdkit import Chem

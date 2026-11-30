@@ -136,6 +136,29 @@ def _strip_isotopes(Chem: Any, mol: Any) -> Any:
     return clean
 
 
+def _clear_attachment_double_bond_stereo(Chem: Any, mol: Any) -> Any:
+    """Drop E/Z flags on double bonds that touch an anchor attachment atom.
+
+    RDKit's coordinate-map ETKDG embedding can crash the interpreter (a native
+    segfault, not a catchable exception) when such a flag sits on the bond at
+    the attachment. The conformer geometry is fixed by the coordinate map, so
+    the flag is unnecessary for embedding; only the embedded molecule is
+    modified, leaving the reported SMILES intact.
+    """
+    for atom in mol.GetAtoms():
+        if not (atom.GetAtomicNum() > 1 and atom.HasProp("pocketfield_fragment")):
+            continue
+        if not any(n.HasProp("pocketfield_anchor") for n in atom.GetNeighbors()):
+            continue
+        for bond in atom.GetBonds():
+            if (
+                bond.GetBondType() == Chem.BondType.DOUBLE
+                and bond.GetStereo() != Chem.BondStereo.STEREONONE
+            ):
+                bond.SetStereo(Chem.BondStereo.STEREONONE)
+    return mol
+
+
 def _align_candidate_to_field(mol: Any, center: np.ndarray, direction: np.ndarray, conf_id: int = 0) -> None:
     conf = mol.GetConformer(conf_id)
     positions = np.array([list(conf.GetAtomPosition(i)) for i in range(mol.GetNumAtoms())])
