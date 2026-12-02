@@ -142,6 +142,19 @@ python scripts/solvation.py --sdf out/pocket_001/grow/candidates.sdf
 
 Reports OBC-GBSA and (optionally) explicit TIP3P solvation energies for each molecule.
 
+### 7. Evaluate a candidate pool against an external oracle
+
+```bash
+python -m pocketfield.cli evaluate \
+  --candidates out/pocket_001/grow/candidates.json \
+  --oracle oracle_scores.csv \
+  --oracle-score-column dock_score \
+  --k 10,25,50,100 \
+  --json-out out/pocket_001/grow/evaluation.json
+```
+
+Compares PocketField's 3D ranking with an external oracle (docking score, experimental label, or a costlier scorer) on the shared molecules and reports Spearman, top-K overlap / recall, enrichment factor, NDCG, and a Murcko-scaffold breakdown. `--oracle-higher-is-better` flips the oracle orientation (default: lower is better, as for docking). Run `grow` with a large `--max-candidates` first — a truncated pool biases the head metrics, and the command warns when the pool size hits the cap. The scaffold split is whole-molecule Murcko (or `murcko_generic`) chemistry; with a fixed anchor every candidate shares the anchor rings, so groups reflect the full molecule, not just the grown arm.
+
 ---
 
 ## Important Options
@@ -186,6 +199,18 @@ Reports OBC-GBSA and (optionally) explicit TIP3P solvation energies for each mol
 --linker-conformers 20
 --linker-fit-rmsd-tolerance 3.0
 --conformers 10
+--score-ensemble best   # best | mean | median | p10 | robust (see Scoring below)
+--ensemble-kt 0.012     # robust only: field soft-min temperature (normalised; 0.6 kcal/mol / 50)
+--clash-quantile 90     # robust only: clash-score percentile (penalises fragile conformers)
+--relax-in-pocket       # anchored only: rotate grown-atom torsions against field+clash before scoring
+--relax-iters 60        # Nelder-Mead iterations for the torsion relaxation
+--relax-strain-weight 1 # UFF strain penalty weight (0 disables; see Scoring)
+--anchor-jitter 0       # anchored only: perturbed anchor poses per conformer (0 off; see Scoring)
+--anchor-jitter-translation 0.3   # max translation jitter (A), uniform in a ball
+--anchor-jitter-rotation 5        # max rotation jitter (deg), random axis, pivots on the anchor
+--anchor-jitter-seed 17
+--jitter-lambda 1       # jitter score = mean + lambda*std across poses
+--funnel-keep 0         # cheap clash-only conformer screen; keep N before full scoring (0 off)
 --pose-refine
 --pose-refine-iters 60
 ```
@@ -196,7 +221,7 @@ Reports OBC-GBSA and (optionally) explicit TIP3P solvation energies for each mol
 
 | Module | Role |
 |--------|------|
-| `pocketfield/cli.py` | Command-line entry point — `build`, `grow`, `design`, `fragments`, `inspect` |
+| `pocketfield/cli.py` | Command-line entry point — `build`, `grow`, `design`, `fragments`, `inspect`, `evaluate` |
 | `pocketfield/atoms.py` | PDB parsing, atom typing, pocket-atom selection by radius |
 | `pocketfield/sphere.py` | Fibonacci sphere directions, shell sampling, numeric arg parsing |
 | `pocketfield/probes.py` | Chemical probe definitions (hydrophobic, donor, acceptor, ±charge) |
@@ -210,6 +235,7 @@ Reports OBC-GBSA and (optionally) explicit TIP3P solvation energies for each mol
 | `pocketfield/assembly.py` | Bonds fragments/linkers onto the anchor through mapped dummies, 3D alignment |
 | `pocketfield/rdkit_grow.py` | `pocketfield grow` orchestrator — embedding, scoring, candidate assembly |
 | `pocketfield/scoring.py` | Candidate field/clash scoring against the pocket field |
+| `pocketfield/evaluate.py` | External-oracle ranking metrics (top-K recall, EF, NDCG) and Murcko scaffold split |
 | `pocketfield/attention.py` | Multi-head cross-attention fragment re-ranking (no learned params) |
 | `pocketfield/solvation.py` | OBC-GBSA implicit-solvent free energy (pure NumPy) |
 | `pocketfield/linker_export.py` | Linker SMILES normalization (`[*:1]`/`[*:2]`) and probe annotation |
@@ -399,6 +425,42 @@ The clash term is a **top-3 mean** of per-atom severities, not a per-heavy-atom 
 The size prior is `0.05` (`--size-prior`, `0` disables): a mild compactness preference, small enough that field fit and clash decide the ranking. At the old `0.15` weight the ordering of clash-free candidates was almost purely by size (Spearman with `n_heavy` = +0.96). The default was calibrated on 37–54 heavy-atom single-arm growth, where the term contributes 0.026–0.039; at ~70-heavy-atom linker scale the same setting is ~40% stronger, so use ≈`0.034` to keep the calibrated strength.
 
 `grow` ranks candidates by `pf_score` alone. Under `--no-drop-2d`, the sector-match score selects which fragment fills each sector; under the default `--drop-2d` even that selection is skipped — every fragment is enumerated and only the 3D score decides.
+
+### Conformer ensembles
+
+Each request embeds `--conformers` conformers per candidate and scores every one; `--score-ensemble` reduces those per-conformer components to one ranking score:
+
+- `best` (default) — the historical argmin-of-composite conformer. Back-compatible, but susceptible to winner's curse: the best of N conformers looks better than the molecule really is on the clash-dominated score.
+- `mean` / `median` / `p10` — aggregate the composite, field and clash distributions with that statistic.
+- `robust` — soft-min the field term with a Boltzmann average (`-kt·log Σ exp(−x/kt)`, `--ensemble-kt`, default `0.6/50 = 0.012` because the field term is normalised, not kcal/mol) and take the clash term at `--clash-quantile` (default 90) so a fragile, high-clash conformer is penalised instead of hidden. The worst per-atom severity across conformers is kept for the hard gate.
+
+Per-candidate records expose `score_ensemble`, `ensemble_kt`, `clash_quantile`, and the full `conformer_scores` / `conformer_field_scores` / `conformer_clash_scores` arrays, so any other mode can be re-derived offline without re-embedding. The Boltzmann form is a soft minimum (at or just below the minimum field term).
+
+### Pocket relaxation (`--relax-in-pocket`, anchored growth only)
+
+By default an embedded conformer is UFF-minimised **in vacuum** (anchor atoms frozen), rigidly registered onto the docked anchor, and scored at that fixed geometry — the pocket only ever contributes to the score, never to the coordinates. `--relax-in-pocket` closes that gap: after registration it selects the grown atoms' rotatable torsions (single, non-ring, non-amide bonds whose moving side contains no anchor atom) and runs a Nelder-Mead local minimisation over those dihedrals with the anchor held fixed (`--relax-iters`, default 60). Torsion rotations preserve bond lengths and angles, so the result stays a valid conformer.
+
+The objective is `field+clash + 0.35 × w × (E_UFF − E_ref) / 50 kcal/mol`, where `E_ref` is the UFF energy of the vacuum-minimised conformer and `w` is `--relax-strain-weight` (default 1, `0` disables). Using the same 50 kcal/mol scale as the field normalisation makes 50 kcal/mol of strain cost about as much as the whole field term; the penalty is added to the **reported** score, so ranking stays consistent with the geometry actually chosen.
+
+On the 6DUK anchor (12 fragments × 3 conformers) relaxation is a **large** effect, tempered by the strain term: with `w=1` every candidate improved, median Δscore −0.07, worst −0.29, clash relief ≈0.21, torsion changes ≤98° (max strain ≈8 kcal/mol). With `w=0` (pure pocket fit) the median is −0.11 but torsions reach 145° and can be unphysical. On a larger 100-candidate, 10-conformer subsample of the same 500-fragment set, relaxation lowered the composite for 98% of candidates (median −0.02, worst −0.19) and re-ranked the top of the list (top-10 overlap with the vacuum ranking 0.30 among matched candidates) — it changes *which* molecules win, not just their scores. Keep the flag off by default until the coupling is validated externally. It does **not**, however, make the ensemble clash quantiles meaningful (see below).
+
+**Calibration warning (6DUK, 10 conformers).** High clash quantiles are *not* a usable robustness signal, with or without pocket relaxation. With vacuum-minimised conformers (474 candidates), aggregating clash at p50–p95 collapses the ranking (Spearman vs `best` 0.33–0.41, top-10 overlap 0.00; `corr(min clash, p90 clash) = +0.05`): the high quantile re-ranks candidates by how many pocket-incompatible torsions ETKDG sampled, not by molecular quality. Re-running the calibration with `--relax-in-pocket` (100-candidate subsample) does not fix this — relaxation shrinks the per-candidate clash spread only ~17% (median max−min 0.76→0.63), leaves `corr(min clash, p90 clash) ≈ 0`, and high quantiles still decay the ranking (robust q90 Spearman +0.12; q-sweep +0.86 / +0.80 / +0.60 / +0.39 / +0.12 at q = 10 / 25 / 50 / 75 / 90). Each conformer relaxes into its own local basin, so the high-clash tail still reflects basin sampling. Only mild quantiles track `best`: `p10` (ρ +0.85, top-10 overlap 0.70) and robust at q≈10 (ρ +0.86). The field soft-min temperature is inert (ρ 0.334→0.314 over kt 0.006–0.05). Use `p10` for a mild winner's-curse guard; do not use `robust` with a high `--clash-quantile` even after relaxation. `best` stays the default until an external oracle validates any change.
+
+### Anchor-pose jitter (`--anchor-jitter`, anchored growth only)
+
+The docked anchor pose is itself uncertain: a rigid placement error of a few tenths of an Angstrom can change the grown arm's field fit and clash. `--anchor-jitter N` measures that sensitivity. For each conformer it scores the identity pose plus `N` perturbed poses — a random-axis rotation (angle uniform in `[0, --anchor-jitter-rotation]`, default 5°) and a translation uniform in a ball of radius `--anchor-jitter-translation` (default 0.3 Å) — pivoting on the anchor atoms so the grown arm swings more than the core. The per-conformer score becomes `mean + λ·std` across those `N+1` scores (`--jitter-lambda`, default 1); the candidate is ranked by the best such conformer and the SDF keeps that conformer at its identity pose. Jitter is deterministic for a given `--anchor-jitter-seed` (default 17).
+
+Records gain `conformer_jitter_scores` (per conformer: identity first, then the jittered poses), `conformer_jitter_mean` / `_std`, `conformer_robust_scores`, `score_no_jitter`, and the jitter settings. It requires `--anchor-structure` and composes with `--score-ensemble best` only — combining it with another ensemble mode raises an error, because the two robustness mechanisms have no well-defined composition. Off by default (bit-identical output). With `--relax-in-pocket`, relaxation runs at the identity pose only; the jittered poses re-score that already-relaxed geometry. The hard clash/field filters are evaluated on the identity-pose ensemble, so jitter only re-ranks and selects the representative conformer — it never rejects a molecule whose identity pose is acceptable.
+
+### Conformer funnel (`--funnel-keep`)
+
+Embedding produces many conformers, but field scoring, `--relax-in-pocket` and `--anchor-jitter` are paid per conformer. `--funnel-keep N` adds a cheap screening stage: after embedding and alignment, each conformer gets a clash-only score (the same top-k severity term used by the full scorer, without the field lookup), and only the `N` lowest-clash conformers proceed to field scoring, relaxation and jitter. The remaining ensemble is aggregated exactly as before (`--score-ensemble` applies to the survivors), so the funnel trades recall on conformers that look sterically bad for a proportional reduction in scoring cost.
+
+The screen is a pure cheapest-clash selection, not a hard rejection: if fewer than `N` conformers were embedded, all are scored. Records gain `funnel_keep`, `conformer_funnel_clash_scores`, `conformer_funnel_screened_ids` and `conformer_funnel_kept_ids`.
+
+Calibration: 15 fragments × 10 conformers, keep 3, on two pockets (6DUK and a 1M17/erlotinib field). Without jitter the ranking was unchanged on both (6DUK zero deltas; 1M17 one delta of 0.003). With `--anchor-jitter 6`: Spearman 0.996 / 0.989, top-5 and top-10 overlap 1.0 on both, max score delta ≤0.014, and 6DUK runtime fell from 66 s to 38 s. With `--relax-in-pocket` the screen sees pre-relaxation geometry: on 1M17 top-5 stayed identical and max score delta was 0.015, but clustered mid-ranks shuffled (Spearman 0.836).
+
+Keep 3 is the calibrated operating point (≈30% of conformers). Aggressive screening is unsafe and pocket-dependent: `--funnel-keep 1` gave Spearman 0.961 on 6DUK but 0.593 on 1M17 (top-5 overlap 0.6), with `--funnel-keep 2` at 0.754 on 1M17. Because the cheap signal ignores the field term, a high-field-fit conformer with middling clash can be screened out; a conformer that relaxation would have rescued can also be dropped. Leave it off when conformer recall matters more than speed. Off by default (bit-identical output).
 
 ### OBC-GBSA solvation
 

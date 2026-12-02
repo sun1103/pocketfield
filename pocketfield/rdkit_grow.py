@@ -76,10 +76,52 @@ from pocketfield.library import (
 from pocketfield.probes import Probe
 from pocketfield.sphere import parse_float_list
 from pocketfield.scoring import (
+    DEFAULT_ENSEMBLE_KT,
+    ENSEMBLE_MODES,
+    _clash_only,
     _dedupe_scored_candidates,
     _record_rejection,
     _score_candidate,  # noqa: F401  (re-export for scripts/score_docked.py)
+    aggregate_conformer_components,
 )
+
+
+def _anchor_jitter_transform(
+    rng: np.random.Generator, translation: float, rotation_deg: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample a small rigid transform: random-axis rotation and a ball translation.
+
+    The rotation angle is uniform in [0, rotation_deg]; the translation is uniform
+    inside a ball of radius ``translation`` Angstrom. Returns (rotation, displacement)
+    with the convention x' = R x + displacement.
+    """
+    axis = rng.normal(size=3)
+    norm = float(np.linalg.norm(axis))
+    axis = axis / norm if norm > 1e-12 else np.array([0.0, 0.0, 1.0])
+    angle = np.deg2rad(float(rng.uniform(0.0, rotation_deg)))
+    x, y, z = axis
+    c, s = np.cos(angle), np.sin(angle)
+    k = 1.0 - c
+    rotation = np.array(
+        [
+            [c + x * x * k, x * y * k - z * s, x * z * k + y * s],
+            [y * x * k + z * s, c + y * y * k, y * z * k - x * s],
+            [z * x * k - y * s, z * y * k + x * s, c + z * z * k],
+        ]
+    )
+    direction = rng.normal(size=3)
+    dnorm = float(np.linalg.norm(direction))
+    direction = direction / dnorm if dnorm > 1e-12 else np.array([0.0, 0.0, 1.0])
+    displacement = direction * translation * float(rng.uniform()) ** (1.0 / 3.0)
+    return rotation, displacement
+
+
+def _apply_rigid_transform(
+    conf: Any, pivot: np.ndarray, rotation: np.ndarray, displacement: np.ndarray
+) -> None:
+    """Rotate conformer coordinates about ``pivot`` then translate, in place."""
+    positions = np.asarray(conf.GetPositions(), dtype=np.float64)
+    conf.SetPositions((positions - pivot) @ rotation.T + pivot + displacement)
 
 
 def grow_candidates(
@@ -116,6 +158,18 @@ def grow_candidates(
     reference_ligand: str | Path | None = None,
     conformers: int = 10,
     size_prior: float = 0.05,
+    score_ensemble: str = "best",
+    ensemble_kt: float = DEFAULT_ENSEMBLE_KT,
+    clash_quantile: float = 90.0,
+    relax_in_pocket: bool = False,
+    relax_iters: int = 60,
+    relax_strain_weight: float = 1.0,
+    anchor_jitter: int = 0,
+    anchor_jitter_translation: float = 0.3,
+    anchor_jitter_rotation: float = 5.0,
+    anchor_jitter_seed: int = 17,
+    jitter_lambda: float = 1.0,
+    funnel_keep: int = 0,
     pose_refine: bool = False,
     pose_refine_iters: int = 60,
     linker_fit_rmsd_tolerance: float = 3.0,
@@ -142,6 +196,26 @@ def grow_candidates(
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+
+    score_ensemble = score_ensemble.lower()
+    if score_ensemble not in ENSEMBLE_MODES:
+        raise ValueError(
+            f"Unknown score ensemble mode: {score_ensemble!r} (choose from {ENSEMBLE_MODES})."
+        )
+    if anchor_jitter < 0:
+        raise ValueError("--anchor-jitter must be >= 0.")
+    if anchor_jitter > 0:
+        if anchor_structure is None:
+            raise ValueError(
+                "--anchor-jitter requires --anchor-structure (anchored growth only)."
+            )
+        if score_ensemble != "best":
+            raise ValueError(
+                "--anchor-jitter composes with --score-ensemble best only; "
+                f"got {score_ensemble!r}."
+            )
+    if funnel_keep < 0:
+        raise ValueError("--funnel-keep must be >= 0.")
 
     field = np.load(field_path, allow_pickle=False)
     plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
@@ -599,10 +673,17 @@ def grow_candidates(
                 ]
                 if not grown_indices:
                     grown_indices = None
+            relax_quartets = (
+                _grown_rotatable_quartets(Chem, mol3d)
+                if relax_in_pocket and anchor_pose is not None and grown_indices
+                else []
+            )
+            anchor_core_indices: list[int] = []
             if anchor_pose is not None:
                 coordMap, coordTranslation = _anchor_coord_map(
                     Chem, mol3d, anchor_smiles, anchor_structure,
                 )
+                anchor_core_indices = list(coordMap)
                 if connect_anchor_dummies and len(coordMap) >= 2:
                     coordMap.update(
                         _linker_attachment_coord_map(
@@ -650,10 +731,11 @@ def grow_candidates(
                         p = conf.GetAtomPosition(i)
                         conf.SetAtomPosition(i, Geometry.Point3D(p.x + cx, p.y + cy, p.z + cz))
 
-            # Align and score every conformer; keep the best (lowest score).
-            best_conf_id = None
-            best_score = None
-            scored: list[float] = []
+            # Align every conformer into the pocket frame. The funnel screens on
+            # the cheap clash-only score here, before field scoring, relaxation
+            # and anchor jitter are paid for each surviving conformer.
+            aligned_conf_ids: list[int] = []
+            funnel_clash: list[float] = []
             for conf_id in list(conf_ids):
                 if _count_bad_bonds(mol3d, conf_id=conf_id) > max(3, mol.GetNumHeavyAtoms() // 10):
                     continue
@@ -664,6 +746,82 @@ def grow_candidates(
                     _fit_to_coord_map(mol3d, coordMap, coordTranslation, conf_id=conf_id)
                 else:
                     _align_candidate_to_field(mol3d, center, request["direction"], conf_id=conf_id)
+                aligned_conf_ids.append(conf_id)
+                if funnel_keep > 0:
+                    funnel_clash.append(
+                        _clash_only(
+                            mol3d,
+                            pocket_atoms,
+                            conf_id=conf_id,
+                            clash_atom_indices=grown_indices,
+                        )["clash_score"]
+                    )
+            kept_conf_ids = list(aligned_conf_ids)
+            if funnel_keep > 0 and len(aligned_conf_ids) > funnel_keep:
+                cheapest = sorted(range(len(aligned_conf_ids)), key=lambda i: funnel_clash[i])
+                kept_conf_ids = [aligned_conf_ids[i] for i in cheapest[:funnel_keep]]
+
+            # Score the surviving conformers; aggregate the ensemble.
+            components: list[dict[str, float | None]] = []
+            component_conf_ids: list[int] = []
+            torsion_deltas: list[float | None] = []
+            jitter_scores: list[list[float]] = []
+            for conf_id in kept_conf_ids:
+                # Reference UFF energy at the vacuum-minimised geometry. Strain
+                # is (current - reference); penalising it keeps relaxation from
+                # buying pocket fit with an unphysical torsion. Commensurate
+                # scale: 0.35 weight x (strain / 50 kcal/mol), mirroring the
+                # field term's normalisation, so 50 kcal/mol of strain costs as
+                # much as the whole field term.
+                relax_ff = None
+                relax_e_ref = None
+                if relax_quartets:
+                    try:
+                        relax_ff = AllChem.UFFGetMoleculeForceField(mol3d, confId=conf_id)
+                        relax_e_ref = float(relax_ff.CalcEnergy())
+                    except Exception:
+                        relax_ff = None
+                        relax_e_ref = None
+
+                def _relax_strain() -> float:
+                    if relax_ff is None or relax_e_ref is None:
+                        return 0.0
+                    relax_ff.Initialize()  # refresh cached positions after torsion moves
+                    return max(0.0, float(relax_ff.CalcEnergy()) - relax_e_ref)
+
+                if relax_quartets:
+                    def _relax_objective(_cid: int = conf_id) -> float:
+                        base = float(
+                            _score_candidate(
+                                mol3d,
+                                center,
+                                shells,
+                                directions,
+                                energies,
+                                probe_names,
+                                pocket_atoms,
+                                field_mins,
+                                field_ranges,
+                                conf_id=_cid,
+                                clash_atom_indices=grown_indices,
+                                field_atom_indices=grown_indices,
+                                size_prior=size_prior,
+                            )["score"]
+                        )
+                        return base + relax_strain_weight * 0.35 * _relax_strain() / 50.0
+
+                    torsion_deltas.append(
+                        _relax_torsions_in_pocket(
+                            Chem,
+                            mol3d,
+                            relax_quartets,
+                            _relax_objective,
+                            conf_id=conf_id,
+                            iters=relax_iters,
+                        )
+                    )
+                else:
+                    torsion_deltas.append(None)
                 conf_score = _score_candidate(
                     mol3d,
                     center,
@@ -679,17 +837,89 @@ def grow_candidates(
                     field_atom_indices=grown_indices,
                     size_prior=size_prior,
                 )
-                scored.append(conf_score["score"])
-                if best_score is None or conf_score["score"] < best_score["score"]:
-                    best_conf_id = conf_id
-                    best_score = conf_score
-            if best_conf_id is None:
+                strain_penalty = 0.0
+                if relax_ff is not None and relax_e_ref is not None:
+                    strain = _relax_strain()
+                    strain_penalty = relax_strain_weight * 0.35 * strain / 50.0
+                    conf_score = dict(conf_score)
+                    conf_score["score"] = float(conf_score["score"]) + strain_penalty
+                    conf_score["relax_strain_kcal"] = strain
+                # Anchor-pose jitter: re-score the same conformer after small rigid
+                # perturbations of the docked anchor, pivoting on the anchor atoms so
+                # the grown arm swings more than the core. Strain is intramolecular
+                # and pose-invariant, so the identity-pose penalty is reused.
+                conformer_jitter: list[float] = []
+                if anchor_jitter > 0:
+                    conf = mol3d.GetConformer(conf_id)
+                    identity_positions = np.asarray(conf.GetPositions(), dtype=np.float64)
+                    pivot_slice = anchor_core_indices if anchor_core_indices else slice(None)
+                    pivot = identity_positions[pivot_slice].mean(axis=0)
+                    rng = np.random.default_rng(
+                        (int(anchor_jitter_seed), int(request_index), int(conf_id))
+                    )
+                    conformer_jitter.append(float(conf_score["score"]))
+                    try:
+                        for _ in range(anchor_jitter):
+                            rotation, displacement = _anchor_jitter_transform(
+                                rng, anchor_jitter_translation, anchor_jitter_rotation
+                            )
+                            _apply_rigid_transform(conf, pivot, rotation, displacement)
+                            jittered = _score_candidate(
+                                mol3d,
+                                center,
+                                shells,
+                                directions,
+                                energies,
+                                probe_names,
+                                pocket_atoms,
+                                field_mins,
+                                field_ranges,
+                                conf_id=conf_id,
+                                clash_atom_indices=grown_indices,
+                                field_atom_indices=grown_indices,
+                                size_prior=size_prior,
+                            )
+                            conformer_jitter.append(
+                                float(jittered["score"]) + strain_penalty
+                            )
+                    finally:
+                        conf.SetPositions(identity_positions)
+                jitter_scores.append(conformer_jitter)
+                components.append(conf_score)
+                component_conf_ids.append(conf_id)
+            if not components:
                 if feat_row is not None:
                     feat_row.update({"outcome": "bad_bond_geometry", "fit_rmsd": None})
                     feature_rows.append(feat_row)
                 _record_rejection(rejections, "bad_bond_geometry")
                 continue
-            score = best_score
+            conformer_scores = [float(c["score"]) for c in components]
+            best_index = int(np.argmin(conformer_scores))
+            best_conf_id = component_conf_ids[best_index]
+            score = aggregate_conformer_components(
+                components, mode=score_ensemble, kt=ensemble_kt, clash_quantile=clash_quantile
+            )
+            # Hard gates stay on the identity-pose ensemble: a molecule with one
+            # acceptable conformer should not be rejected because the jitter
+            # selection prefers a different representative.
+            gate_score = score
+            final_score = float(score["score"])
+            jitter_mean: list[float] = []
+            jitter_std: list[float] = []
+            jitter_robust: list[float] = []
+            if anchor_jitter > 0:
+                for values in jitter_scores:
+                    arr = np.asarray(values, dtype=np.float64)
+                    jitter_mean.append(float(arr.mean()))
+                    jitter_std.append(float(arr.std()))
+                    jitter_robust.append(float(arr.mean() + jitter_lambda * arr.std()))
+                # Robust-best conformer: keep its identity-pose field/clash record
+                # but rank by mu + lambda*sigma across the jittered anchor poses.
+                best_index = int(np.argmin(jitter_robust))
+                best_conf_id = component_conf_ids[best_index]
+                score = dict(components[best_index])
+                score["score"] = jitter_robust[best_index]
+                final_score = jitter_robust[best_index]
             if pose_refine and anchor_pose is None:
                 _refine_pose(
                     mol3d,
@@ -705,7 +935,7 @@ def grow_candidates(
                     iters=pose_refine_iters,
                     size_prior=size_prior,
                 )
-                score = _score_candidate(
+                components[best_index] = _score_candidate(
                     mol3d,
                     center,
                     shells,
@@ -720,13 +950,19 @@ def grow_candidates(
                     field_atom_indices=grown_indices,
                     size_prior=size_prior,
                 )
-            if score["clash_score"] > max_clash_score:
+                conformer_scores[best_index] = float(components[best_index]["score"])
+                score = aggregate_conformer_components(
+                    components, mode=score_ensemble, kt=ensemble_kt, clash_quantile=clash_quantile
+                )
+                gate_score = score
+                final_score = float(score["score"])
+            if gate_score["clash_score"] > max_clash_score:
                 _record_rejection(rejections, "clash_filter")
                 continue
-            if score["clash_max_atom"] > max_clash_atom:
+            if gate_score["clash_max_atom"] > max_clash_atom:
                 _record_rejection(rejections, "clash_atom_filter")
                 continue
-            if max_field_score is not None and score["field_score"] > max_field_score:
+            if max_field_score is not None and gate_score["field_score"] > max_field_score:
                 _record_rejection(rejections, "field_filter")
                 continue
             linker_fit_rmsd = _linker_fit_rmsd(mol3d, anchor_pose, conf_id=best_conf_id)
@@ -749,7 +985,6 @@ def grow_candidates(
             )
             # Sector match was already used for fragment selection.
             # Final score uses only field + clash (orthogonal 3D fit signals).
-            final_score = score["score"]
             candidate = {
                 "rank": 0,
                 "smiles": smiles,
@@ -786,10 +1021,36 @@ def grow_candidates(
                 "clash_score_sc": score.get("clash_score_sc", 0.0),
                 "raw_score": score["score"],
                 "score": final_score,
+                "score_ensemble": score_ensemble,
+                "ensemble_kt": float(ensemble_kt),
+                "clash_quantile": float(clash_quantile),
+                "conformer_scores": conformer_scores,
+                "conformer_field_scores": [float(c["field_score"]) for c in components],
+                "conformer_clash_scores": [float(c["clash_score"]) for c in components],
+                "relax_in_pocket": bool(relax_in_pocket),
+                "relax_iters": int(relax_iters),
+                "relax_strain_weight": float(relax_strain_weight),
+                "conformer_torsion_delta_deg": torsion_deltas,
+                "conformer_relax_strain_kcal": [c.get("relax_strain_kcal") for c in components],
+                "anchor_jitter": int(anchor_jitter),
+                "anchor_jitter_translation": float(anchor_jitter_translation),
+                "anchor_jitter_rotation_deg": float(anchor_jitter_rotation),
+                "anchor_jitter_seed": int(anchor_jitter_seed),
+                "jitter_lambda": float(jitter_lambda),
+                "n_jitter_poses": int(anchor_jitter + 1) if anchor_jitter > 0 else 0,
+                "conformer_jitter_scores": jitter_scores if anchor_jitter > 0 else None,
+                "conformer_jitter_mean": jitter_mean or None,
+                "conformer_jitter_std": jitter_std or None,
+                "conformer_robust_scores": jitter_robust or None,
+                "score_no_jitter": float(min(conformer_scores)) if conformer_scores else 0.0,
+                "funnel_keep": int(funnel_keep),
+                "conformer_funnel_clash_scores": funnel_clash if funnel_keep > 0 else None,
+                "conformer_funnel_screened_ids": aligned_conf_ids if funnel_keep > 0 else None,
+                "conformer_funnel_kept_ids": kept_conf_ids if funnel_keep > 0 else None,
                 "heavy_atoms": mol.GetNumHeavyAtoms(),
-                "n_conformers": len(scored),
-                "score_mean": float(np.mean(scored)) if scored else 0.0,
-                "score_std": float(np.std(scored)) if scored else 0.0,
+                "n_conformers": len(components),
+                "score_mean": float(np.mean(conformer_scores)) if conformer_scores else 0.0,
+                "score_std": float(np.std(conformer_scores)) if conformer_scores else 0.0,
                 "best_conf_id": int(best_conf_id),
             }
             mol3d.SetProp("_Name", f"pocketfield_{len(candidates) + 1}")
@@ -825,6 +1086,7 @@ def grow_candidates(
         "total_requests": len(requests),
         "rejections": rejections,
         "filters": {
+            "max_candidates": max_candidates,
             "max_heavy_atoms": max_heavy_atoms,
             "max_linker_atoms": max_linker_atoms,
             "diversity_threshold": diversity_threshold,
@@ -838,6 +1100,7 @@ def grow_candidates(
             "connect_anchor_dummies": connect_anchor_dummies,
             "linker_distance_tolerance": linker_distance_tolerance,
             "linker_conformers": linker_conformers,
+            "funnel_keep": funnel_keep,
             "retro_rules": str(retro_rules) if retro_rules else None,
         },
         "fragment_library": str(fragment_library) if fragment_library else "built-in",
@@ -990,9 +1253,12 @@ def _nelder_mead(
 ) -> tuple[np.ndarray, float]:
     """Deterministic Nelder-Mead simplex (NumPy-only, no scipy)."""
     n = len(x0)
-    simplex = [np.asarray(x0, dtype=np.float64)]
+    # np.array (not asarray) is required: asarray returns x0 itself for an
+    # ndarray, so the in-place step below would mutate x0 and leave every
+    # simplex vertex aliased to the same array (all vertices identical).
+    simplex = [np.array(x0, dtype=np.float64)]
     for i in range(n):
-        p = np.asarray(x0, dtype=np.float64)
+        p = np.array(x0, dtype=np.float64)
         p[i] += step[i]
         simplex.append(p)
     fvals = [float(f(p)) for p in simplex]
@@ -1029,6 +1295,129 @@ def _nelder_mead(
 
     best = int(np.argmin(fvals))
     return simplex[best], fvals[best]
+
+
+def _grown_rotatable_quartets(Chem: Any, mol: Any) -> list[tuple[int, int, int, int]]:
+    """Rotatable-bond dihedral quartets whose moving side is grown-only.
+
+    Each eligible single, non-ring bond is oriented so the fixed end (index
+    ``j``) is on the anchor side and the moving end (``k``) is on the grown
+    side. ``SetDihedralDeg(i, j, k, l, x)`` rotates the ``l``-side subtree, so
+    relaxing these torsions never moves the docked anchor. Amide C-N bonds and
+    ring bonds are excluded; a bond whose moving subtree contains an anchor
+    atom is skipped (it would drag the docked pose).
+    """
+    anchor = {a.GetIdx() for a in mol.GetAtoms() if a.HasProp("pocketfield_anchor")}
+    grown = {
+        a.GetIdx()
+        for a in mol.GetAtoms()
+        if a.HasProp("pocketfield_fragment") and a.GetAtomicNum() > 1
+    }
+    if not anchor or not grown:
+        return []
+    neighbors = {a.GetIdx(): [n.GetIdx() for n in a.GetNeighbors()] for a in mol.GetAtoms()}
+
+    # Multi-source BFS from the anchor atoms: shallower = fixed side.
+    depth: dict[int, int] = {}
+    queue = list(anchor)
+    head = 0
+    for idx in queue:
+        depth[idx] = 0
+    while head < len(queue):
+        u = queue[head]
+        head += 1
+        for v in neighbors[u]:
+            if v not in depth:
+                depth[v] = depth[u] + 1
+                queue.append(v)
+
+    def anchor_in_subtree(start: int, blocked: int) -> bool:
+        seen = {blocked}
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            if u in anchor:
+                return True
+            for v in neighbors[u]:
+                if v not in seen:
+                    seen.add(v)
+                    stack.append(v)
+        return False
+
+    def is_amide(a: Any, b: Any) -> bool:
+        for n_atom, c_atom in ((a, b), (b, a)):
+            if n_atom.GetAtomicNum() != 7 or c_atom.GetAtomicNum() != 6:
+                continue
+            if any(
+                bond.GetBondType() == Chem.BondType.DOUBLE
+                and bond.GetOtherAtom(c_atom).GetAtomicNum() in (8, 16)
+                for bond in c_atom.GetBonds()
+            ):
+                return True
+        return False
+
+    quartets: list[tuple[int, int, int, int]] = []
+    for bond in mol.GetBonds():
+        if bond.GetBondType() != Chem.BondType.SINGLE or bond.IsInRing():
+            continue
+        a, b = bond.GetBeginAtom(), bond.GetEndAtom()
+        if a.GetAtomicNum() <= 1 or b.GetAtomicNum() <= 1:
+            continue
+        ia, ib = a.GetIdx(), b.GetIdx()
+        if ia not in depth or ib not in depth:
+            continue
+        j_atom, k_atom = (a, b) if depth[ia] <= depth[ib] else (b, a)
+        j, k = j_atom.GetIdx(), k_atom.GetIdx()
+        if k not in grown:
+            continue
+        i_choices = [n.GetIdx() for n in j_atom.GetNeighbors() if n.GetIdx() != k]
+        l_choices = [n.GetIdx() for n in k_atom.GetNeighbors() if n.GetIdx() != j]
+        if not i_choices or not l_choices:
+            continue
+        if is_amide(a, b) or anchor_in_subtree(k, j):
+            continue
+        i, l = i_choices[0], l_choices[0]
+        if len({i, j, k, l}) < 4:
+            continue
+        quartets.append((i, j, k, l))
+    return quartets
+
+
+def _relax_torsions_in_pocket(
+    Chem: Any,
+    mol: Any,
+    quartets: list[tuple[int, int, int, int]],
+    objective: Any,
+    conf_id: int = 0,
+    iters: int = 60,
+) -> float | None:
+    """Local torsion relaxation against *objective* with the anchor fixed.
+
+    Optimises the selected dihedrals with Nelder-Mead starting from the
+    embedded geometry. Torsion rotations preserve bond lengths/angles, so the
+    result stays a valid conformer; only torsions change. Returns the largest
+    absolute torsion change (degrees), or ``None`` when there is nothing to
+    rotate.
+    """
+    if not quartets:
+        return None
+    from rdkit.Chem import rdMolTransforms
+
+    conf = mol.GetConformer(conf_id)
+    x0 = np.asarray(
+        [rdMolTransforms.GetDihedralDeg(conf, q[0], q[1], q[2], q[3]) for q in quartets],
+        dtype=np.float64,
+    )
+
+    def evaluate(x: np.ndarray) -> float:
+        for (i, j, k, l), angle in zip(quartets, x):
+            rdMolTransforms.SetDihedralDeg(conf, i, j, k, l, float(angle))
+        return float(objective())
+
+    best_x, _ = _nelder_mead(evaluate, x0, np.full(len(quartets), 15.0), iters)
+    evaluate(best_x)
+    delta = np.abs((best_x - x0 + 180.0) % 360.0 - 180.0)
+    return float(delta.max())
 
 
 def _refine_pose(

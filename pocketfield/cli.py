@@ -14,11 +14,13 @@ from pocketfield.atoms import (
     read_pdb_coordinates,
     select_pocket_atoms,
 )
+from pocketfield.evaluate import evaluate_files
 from pocketfield.field import compute_field
 from pocketfield.io import write_json
 from pocketfield.plan import build_growth_plan
 from pocketfield.probes import get_probes
 from pocketfield.rdkit_grow import grow_candidates, load_fragments
+from pocketfield.scoring import DEFAULT_ENSEMBLE_KT, ENSEMBLE_MODES
 from pocketfield.sectors import assign_sectors, rank_sector_pairs, rank_single_sectors
 from pocketfield.sphere import parse_center, parse_float_list, shell_points, fibonacci_directions
 
@@ -37,6 +39,8 @@ def main(argv: list[str] | None = None) -> int:
             fragments(args)
         elif args.command == "inspect":
             inspect_outputs(args)
+        elif args.command == "evaluate":
+            evaluate_outputs(args)
         else:
             parser.error("missing command")
     except Exception as exc:
@@ -174,6 +178,18 @@ def grow(args: argparse.Namespace) -> None:
         max_clash_atom=args.max_clash_atom,
         max_field_score=args.max_field_score,
         size_prior=args.size_prior,
+        score_ensemble=args.score_ensemble,
+        ensemble_kt=args.ensemble_kt,
+        clash_quantile=args.clash_quantile,
+        relax_in_pocket=args.relax_in_pocket,
+        relax_iters=args.relax_iters,
+        relax_strain_weight=args.relax_strain_weight,
+        anchor_jitter=args.anchor_jitter,
+        anchor_jitter_translation=args.anchor_jitter_translation,
+        anchor_jitter_rotation=args.anchor_jitter_rotation,
+        anchor_jitter_seed=args.anchor_jitter_seed,
+        jitter_lambda=args.jitter_lambda,
+        funnel_keep=args.funnel_keep,
         sector_match_weight=args.sector_match_weight,
         retro_rules=args.retro_rules,
         retro_script=args.retro_script,
@@ -251,6 +267,18 @@ def design(args: argparse.Namespace) -> None:
             max_clash_atom=args.max_clash_atom,
             max_field_score=args.max_field_score,
             size_prior=args.size_prior,
+            score_ensemble=args.score_ensemble,
+            ensemble_kt=args.ensemble_kt,
+            clash_quantile=args.clash_quantile,
+            relax_in_pocket=args.relax_in_pocket,
+            relax_iters=args.relax_iters,
+            relax_strain_weight=args.relax_strain_weight,
+            anchor_jitter=args.anchor_jitter,
+            anchor_jitter_translation=args.anchor_jitter_translation,
+            anchor_jitter_rotation=args.anchor_jitter_rotation,
+            anchor_jitter_seed=args.anchor_jitter_seed,
+            jitter_lambda=args.jitter_lambda,
+            funnel_keep=args.funnel_keep,
             sector_match_weight=args.sector_match_weight,
             retro_rules=args.retro_rules,
             retro_script=args.retro_script,
@@ -285,6 +313,75 @@ def inspect_outputs(args: argparse.Namespace) -> None:
     if args.json_out:
         write_json(args.json_out, report)
         print(f"Wrote {args.json_out}")
+
+
+def evaluate_outputs(args: argparse.Namespace) -> None:
+    report = evaluate_files(
+        args.candidates,
+        args.oracle,
+        oracle_smiles_column=args.oracle_smiles_column,
+        oracle_score_column=args.oracle_score_column,
+        oracle_higher_is_better=args.oracle_higher_is_better,
+        k_values=[int(value) for value in parse_float_list(args.k)],
+        scaffolds=not args.no_scaffolds,
+        min_group_size=args.min_scaffold_size,
+        top_groups=args.top,
+    )
+    _print_evaluate_report(report)
+    if args.json_out:
+        write_json(args.json_out, report)
+        print(f"Wrote {args.json_out}")
+
+
+def _print_evaluate_report(report: dict) -> None:
+    print(
+        f"Matched {report['n_matched']} molecules "
+        f"(pool {report['n_pool']}, oracle {report['n_oracle']})"
+    )
+    if report.get("n_oracle_absent"):
+        print(f"  note: {report['n_oracle_absent']} oracle molecules are absent from the pool")
+    if report.get("oracle_duplicates") or report.get("oracle_skipped"):
+        print(
+            f"  oracle rows: {report.get('oracle_duplicates', 0)} duplicate, "
+            f"{report.get('oracle_skipped', 0)} skipped"
+        )
+    if report.get("pool_truncated"):
+        print(
+            "  WARNING: pool size hits --max-candidates; rank metrics are biased. "
+            "Re-run grow with a larger cap for unbiased top-K recall."
+        )
+    print(f"Spearman(PocketField, oracle) = {report['spearman']:+.3f}")
+    print()
+    print(f"{'K':>5} {'hits':>5} {'recall':>7} {'EF':>7} {'NDCG':>7}")
+    for row in report["metrics"]:
+        enrichment = row["enrichment_factor"]
+        enrichment_text = f"{enrichment:7.2f}" if enrichment is not None else "      -"
+        print(
+            f"{row['k']:5d} {row['overlap']:5d} {row['recall']:7.3f} "
+            f"{enrichment_text} {row['ndcg']:7.3f}"
+        )
+    scaffolds = report.get("scaffolds")
+    if scaffolds:
+        for block in scaffolds.values():
+            print()
+            print(
+                f"Scaffolds ({block['kind']}): {block['n_scaffolds']} distinct; "
+                f"top-share PF={block['top_scaffold_share_pf']:.2f} "
+                f"oracle={block['top_scaffold_share_oracle']:.2f}; "
+                f"entropy PF={block['entropy_pf']:.2f} oracle={block['entropy_oracle']:.2f}"
+            )
+            print(
+                f"  {'scaffold':<30} {'n':>4} {'pf_top':>6} "
+                f"{'or_top':>7} {'hits':>5} {'mean_rank%':>10}"
+            )
+            for group in block["groups"]:
+                print(
+                    f"  {group['scaffold'][:30]:<30} {group['n']:4d} {group['pf_top']:6d} "
+                    f"{group['oracle_top']:7d} {group['overlap']:5d} "
+                    f"{group['mean_pf_rank_pct']:10.1f}"
+                )
+    elif report.get("scaffold_note"):
+        print(f"\n{report['scaffold_note']}")
 
 
 def _inspect_paths(args: argparse.Namespace) -> dict[str, Path]:
@@ -618,6 +715,42 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument("--candidates", help="Explicit path to candidates.json.")
     inspect_parser.add_argument("--top", type=int, default=5, help="Number of rows per section.")
     inspect_parser.add_argument("--json-out", help="Optional path to write inspection report JSON.")
+
+    evaluate_parser = subparsers.add_parser(
+        "evaluate",
+        help="compare a candidate pool against an external oracle ranking",
+    )
+    evaluate_parser.add_argument(
+        "--candidates",
+        required=True,
+        help="candidates.json from grow. Use a larger --max-candidates for unbiased top-K.",
+    )
+    evaluate_parser.add_argument(
+        "--oracle",
+        required=True,
+        help="CSV/JSON/JSONL oracle with a SMILES column and a score column.",
+    )
+    evaluate_parser.add_argument("--oracle-smiles-column", default="smiles")
+    evaluate_parser.add_argument("--oracle-score-column", default="score")
+    evaluate_parser.add_argument(
+        "--oracle-higher-is-better",
+        action="store_true",
+        help="Oracle scores are better when larger (default: lower is better, e.g. docking).",
+    )
+    evaluate_parser.add_argument("--k", default="10,25,50,100", help="Comma-separated top-K cutoffs.")
+    evaluate_parser.add_argument(
+        "--no-scaffolds",
+        action="store_true",
+        help="Skip the Murcko scaffold / chemotype breakdown (needs RDKit).",
+    )
+    evaluate_parser.add_argument(
+        "--min-scaffold-size",
+        type=int,
+        default=2,
+        help="Only report scaffold groups with at least this many matched molecules.",
+    )
+    evaluate_parser.add_argument("--top", type=int, default=10, help="Scaffold groups to print.")
+    evaluate_parser.add_argument("--json-out", help="Optional path to write the evaluation report JSON.")
     return parser
 
 
@@ -754,6 +887,116 @@ def _add_grow_arguments(parser: argparse.ArgumentParser, include_inputs: bool = 
         type=int,
         default=10,
         help="Number of RDKit conformers generated per candidate for ensemble scoring.",
+    )
+    parser.add_argument(
+        "--score-ensemble",
+        choices=list(ENSEMBLE_MODES),
+        default="best",
+        help=(
+            "How to reduce per-conformer component scores to one ranking score. "
+            "'best' keeps the historical argmin-of-composite conformer; 'robust' "
+            "soft-mins the field term and takes the clash term at --clash-quantile "
+            "(penalises fragile, high-clash conformers). Default: best."
+        ),
+    )
+    parser.add_argument(
+        "--ensemble-kt",
+        type=float,
+        default=DEFAULT_ENSEMBLE_KT,
+        help=(
+            "Soft-min temperature for the field term under --score-ensemble robust, "
+            "in normalised field-score units (default 0.6/50 = 0.012, i.e. 0.6 kcal/mol "
+            "against the 50 kcal/mol field cap)."
+        ),
+    )
+    parser.add_argument(
+        "--clash-quantile",
+        type=float,
+        default=90.0,
+        help=(
+            "Clash-score percentile used by --score-ensemble robust so a fragile "
+            "high-clash conformer is penalised rather than hidden. Note: conformers "
+            "are vacuum-minimised, so p50+ re-ranks by ETKDG sampling rather than "
+            "fragility; only q~10 has been calibrated. Default: 90."
+        ),
+    )
+    parser.add_argument(
+        "--relax-in-pocket",
+        action="store_true",
+        help=(
+            "Relax each embedded conformer in the pocket before scoring: rotate the "
+            "grown atoms' rotatable torsions (anchor frozen) to minimise field+clash. "
+            "Off by default; anchored growth only."
+        ),
+    )
+    parser.add_argument(
+        "--relax-iters",
+        type=int,
+        default=60,
+        help="Nelder-Mead iterations for --relax-in-pocket torsion relaxation. Default: 60.",
+    )
+    parser.add_argument(
+        "--relax-strain-weight",
+        type=float,
+        default=1.0,
+        help=(
+            "Weight of the UFF strain penalty added to the score during "
+            "--relax-in-pocket: 0.35 * weight * (E_uff - E_ref) / 50 kcal/mol. "
+            "Keeps relaxation from choosing unphysical torsions; 0 disables."
+        ),
+    )
+    parser.add_argument(
+        "--anchor-jitter",
+        type=int,
+        default=0,
+        help=(
+            "Number of perturbed anchor poses scored per conformer (0 disables). "
+            "Requires --anchor-structure. Ranks by mean + --jitter-lambda * std "
+            "across the identity pose plus the jittered poses, so a candidate whose "
+            "score is fragile to anchor placement is penalised. Composes with "
+            "--score-ensemble best only."
+        ),
+    )
+    parser.add_argument(
+        "--anchor-jitter-translation",
+        type=float,
+        default=0.3,
+        help="Max anchor translation jitter in Angstrom, uniform in a ball. Default: 0.3.",
+    )
+    parser.add_argument(
+        "--anchor-jitter-rotation",
+        type=float,
+        default=5.0,
+        help=(
+            "Max anchor rotation jitter in degrees (random axis, angle uniform in "
+            "[0, value]), pivoting on the anchor atoms. Default: 5."
+        ),
+    )
+    parser.add_argument(
+        "--anchor-jitter-seed",
+        type=int,
+        default=17,
+        help="Seed for the anchor-pose jitter. Default: 17.",
+    )
+    parser.add_argument(
+        "--jitter-lambda",
+        type=float,
+        default=1.0,
+        help=(
+            "Weight of the pose standard deviation in the jitter score "
+            "(mean + lambda * std). Default: 1."
+        ),
+    )
+    parser.add_argument(
+        "--funnel-keep",
+        type=int,
+        default=0,
+        help=(
+            "Conformer funnel: after embedding and alignment, keep only the N "
+            "conformers with the lowest cheap clash-only score and pay for field "
+            "scoring, relaxation and anchor jitter just on those. 0 disables "
+            "(default). The molecule-level hard gates still apply afterwards."
+        ),
     )
     parser.add_argument(
         "--max-candidates", type=int, default=50, help="Maximum generated candidates."

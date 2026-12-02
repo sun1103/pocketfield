@@ -546,6 +546,15 @@ class PocketFieldSmokeTest(unittest.TestCase):
             self.assertIn("score_mean", candidates["candidates"][0])
             self.assertGreaterEqual(candidates["candidates"][0]["n_conformers"], 1)
             self.assertGreaterEqual(candidates["candidates"][0]["best_conf_id"], 0)
+            # Ensemble + relaxation metadata is always recorded; relaxation is
+            # refused (off) in de-novo mode, which has no fixed anchor.
+            self.assertEqual(
+                len(candidates["candidates"][0]["conformer_scores"]),
+                candidates["candidates"][0]["n_conformers"],
+            )
+            self.assertEqual(candidates["candidates"][0]["score_ensemble"], "best")
+            self.assertFalse(candidates["candidates"][0]["relax_in_pocket"])
+            self.assertIn("conformer_torsion_delta_deg", candidates["candidates"][0])
             # Reworked clash: top-k severity is reported and the hard per-atom
             # gate threshold is recorded.
             self.assertIn("clash_score_raw", candidates["candidates"][0])
@@ -1629,6 +1638,563 @@ class PocketFieldSmokeTest(unittest.TestCase):
         fallback = map_to_names(run({1: aryl}))
         self.assertEqual(fallback[1], {"aryl_phenyl"})
         self.assertEqual(fallback[2], {"shared_methyl"})
+
+    def test_aggregate_conformer_components_modes(self) -> None:
+        from pocketfield.scoring import (
+            DEFAULT_ENSEMBLE_KT,
+            _softmin,
+            aggregate_conformer_components,
+        )
+
+        def comp(field: float, clash: float) -> dict:
+            return {
+                "field_score": field,
+                "field_score_whole": field,
+                "field_score_grown": field,
+                "size_prior": 0.05,
+                "clash_score": clash,
+                "clash_score_raw": clash,
+                "clash_max_atom": clash,
+                "clash_score_bb": 0.0,
+                "clash_score_sc": 0.0,
+                "score": 0.35 * field + 0.30 * clash,
+            }
+
+        components = [comp(0.1, 0.1), comp(0.9, 0.05), comp(0.2, 0.8)]
+
+        best = aggregate_conformer_components(components, mode="best")
+        self.assertEqual(best["score"], components[0]["score"])
+        self.assertEqual(best["score_ensemble"], "best")
+
+        mean = aggregate_conformer_components(components, mode="mean")
+        self.assertAlmostEqual(mean["field_score"], 0.4)
+        self.assertAlmostEqual(mean["score"], float(np.mean([c["score"] for c in components])))
+
+        robust = aggregate_conformer_components(components, mode="robust")
+        field_lo = min(c["field_score"] for c in components)
+        self.assertLessEqual(robust["field_score"], field_lo + 1e-12)
+        self.assertGreater(robust["field_score"], field_lo - 0.05)
+        self.assertAlmostEqual(
+            robust["clash_score"],
+            float(np.percentile([0.1, 0.05, 0.8], 90.0)),
+        )
+        self.assertAlmostEqual(robust["clash_max_atom"], 0.8)
+        self.assertAlmostEqual(
+            robust["score"],
+            0.35 * robust["field_score"] + 0.30 * robust["clash_score"],
+        )
+
+        self.assertAlmostEqual(_softmin(np.array([0.2, 0.5]), kt=0.0), 0.2)
+        self.assertLessEqual(_softmin(np.array([0.2, 0.5]), kt=DEFAULT_ENSEMBLE_KT), 0.2 + 1e-12)
+        with self.assertRaises(ValueError):
+            aggregate_conformer_components(components, mode="nonsense")
+
+    def test_nelder_mead_converges_and_does_not_mutate_start(self) -> None:
+        from pocketfield.rdkit_grow import _nelder_mead
+
+        def f(x):
+            return float(((x - 1.0) ** 2).sum())
+
+        x0 = np.array([5.0, -3.0])
+        best_x, best_f = _nelder_mead(f, x0, np.array([1.0, 1.0]), 200)
+        self.assertAlmostEqual(best_f, 0.0, places=4)
+        np.testing.assert_allclose(best_x, [1.0, 1.0], atol=1e-2)
+        # Regression: np.asarray aliased x0, so simplex construction mutated the
+        # caller's start point and collapsed every vertex onto one array.
+        np.testing.assert_allclose(x0, [5.0, -3.0])
+
+    def test_pocket_torsion_relaxation_keeps_anchor_fixed_when_rdkit_available(self) -> None:
+        try:
+            from rdkit import Chem
+            from rdkit.Chem import AllChem, rdMolTransforms
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+
+        from pocketfield.assembly import _assemble_molecule
+        from pocketfield.rdkit_grow import (
+            _grown_rotatable_quartets,
+            _relax_torsions_in_pocket,
+        )
+
+        class _Frag:
+            name = "chain"
+            smiles = "[*:1]CCCCO"
+
+        mol = _assemble_molecule(
+            Chem, "O=C1c2ccccc2CN1[*:1]", [{"map": 1, "fragment": _Frag()}]
+        )
+        mol = Chem.AddHs(mol)
+        self.assertGreaterEqual(AllChem.EmbedMolecule(mol, randomSeed=17), 0)
+
+        quartets = _grown_rotatable_quartets(Chem, mol)
+        self.assertGreater(len(quartets), 0)
+
+        anchor_idx = [a.GetIdx() for a in mol.GetAtoms() if a.HasProp("pocketfield_anchor")]
+        conf = mol.GetConformer()
+        anchor_before = np.array(
+            [[conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z]
+             for i in anchor_idx]
+        )
+
+        def objective() -> float:
+            c = mol.GetConformer()
+            return float(
+                sum(
+                    (abs(np.degrees(rdMolTransforms.GetDihedralRad(c, *q))) - 180.0) ** 2
+                    for q in quartets
+                )
+            )
+
+        before = objective()
+        delta = _relax_torsions_in_pocket(Chem, mol, quartets, objective, iters=200)
+        self.assertIsNotNone(delta)
+        self.assertGreater(delta, 10.0)
+        self.assertLess(objective(), before * 1e-3)
+
+        anchor_after = np.array(
+            [[conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z]
+             for i in anchor_idx]
+        )
+        np.testing.assert_allclose(anchor_after, anchor_before, atol=1e-6)
+
+
+class AnchorJitterTest(unittest.TestCase):
+    def test_transform_is_rigid_deterministic_and_bounded(self) -> None:
+        from pocketfield.rdkit_grow import _anchor_jitter_transform
+
+        rotation_a, shift_a = _anchor_jitter_transform(np.random.default_rng(7), 0.3, 5.0)
+        rotation_b, shift_b = _anchor_jitter_transform(np.random.default_rng(7), 0.3, 5.0)
+        np.testing.assert_array_equal(rotation_a, rotation_b)
+        np.testing.assert_array_equal(shift_a, shift_b)
+
+        np.testing.assert_allclose(rotation_a @ rotation_a.T, np.eye(3), atol=1e-10)
+        self.assertAlmostEqual(float(np.linalg.det(rotation_a)), 1.0, places=10)
+        angle = np.degrees(np.arccos(np.clip((np.trace(rotation_a) - 1.0) / 2.0, -1.0, 1.0)))
+        self.assertLessEqual(angle, 5.0 + 1e-9)
+        self.assertLessEqual(float(np.linalg.norm(shift_a)), 0.3 + 1e-12)
+
+        rotation_zero, shift_zero = _anchor_jitter_transform(np.random.default_rng(1), 0.0, 0.0)
+        np.testing.assert_allclose(rotation_zero, np.eye(3), atol=1e-12)
+        np.testing.assert_allclose(shift_zero, 0.0, atol=1e-12)
+
+    def test_apply_rigid_transform_preserves_pairwise_distances(self) -> None:
+        from pocketfield.rdkit_grow import _anchor_jitter_transform, _apply_rigid_transform
+
+        class FakeConformer:
+            def __init__(self, positions):
+                self.positions = np.array(positions, dtype=np.float64)
+
+            def GetPositions(self):
+                return self.positions.copy()
+
+            def SetPositions(self, positions):
+                self.positions = np.array(positions, dtype=np.float64)
+
+        rng = np.random.default_rng(3)
+        coords = rng.normal(size=(6, 3)) * 2.0
+        conformer = FakeConformer(coords)
+        rotation, shift = _anchor_jitter_transform(rng, 0.3, 5.0)
+        _apply_rigid_transform(conformer, coords[:2].mean(axis=0), rotation, shift)
+
+        before = np.linalg.norm(coords[:, None] - coords[None, :], axis=2)
+        after = np.linalg.norm(
+            conformer.positions[:, None] - conformer.positions[None, :], axis=2
+        )
+        np.testing.assert_allclose(after, before, atol=1e-10)
+
+    def test_grow_anchor_jitter_records_robust_scores_when_rdkit_available(self) -> None:
+        try:
+            import rdkit  # noqa: F401
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = Path(tmp) / "build"
+            grow_dir = Path(tmp) / "grow"
+            build_rc = main(
+                [
+                    "build",
+                    "--protein",
+                    str(ROOT / "examples" / "tiny_receptor.pdb"),
+                    "--ligand",
+                    str(ROOT / "examples" / "tiny_ligand.pdb"),
+                    "--out-dir",
+                    str(build_dir),
+                    "--samples",
+                    "64",
+                    "--sectors",
+                    "12",
+                    "--shells",
+                    "2.5,3.5",
+                    "--top-k",
+                    "6",
+                ]
+            )
+            self.assertEqual(build_rc, 0)
+
+            common = [
+                "grow",
+                "--field",
+                str(build_dir / "field.npz"),
+                "--plan",
+                str(build_dir / "growth_plan.json"),
+                "--metadata",
+                str(build_dir / "metadata.json"),
+                "--anchor-structure",
+                str(ROOT / "examples" / "anchor_dummy.sdf"),
+                "--sectors-per-dummy",
+                "2",
+                "--max-candidates",
+                "5",
+                "--top-sectors",
+                "4",
+                "--fragments-per-sector",
+                "2",
+                "--max-clash-score",
+                "1000",
+                "--max-clash-atom",
+                "1000",
+                "--max-field-score",
+                "10000",
+                "--conformers",
+                "3",
+            ]
+            grow_rc = main(
+                common
+                + [
+                    "--out-dir",
+                    str(grow_dir),
+                    "--anchor-jitter",
+                    "3",
+                    "--anchor-jitter-translation",
+                    "0.2",
+                    "--anchor-jitter-rotation",
+                    "3",
+                ]
+            )
+            self.assertEqual(grow_rc, 0)
+
+            candidates = json.loads((grow_dir / "candidates.json").read_text())
+            self.assertGreater(candidates["candidate_count"], 0)
+            self.assertEqual(candidates["filters"]["max_candidates"], 5)
+            candidate = candidates["candidates"][0]
+            self.assertEqual(candidate["anchor_jitter"], 3)
+            self.assertEqual(candidate["n_jitter_poses"], 4)
+            self.assertAlmostEqual(candidate["anchor_jitter_translation"], 0.2)
+            self.assertAlmostEqual(candidate["anchor_jitter_rotation_deg"], 3.0)
+            self.assertAlmostEqual(candidate["jitter_lambda"], 1.0)
+            self.assertEqual(len(candidate["conformer_jitter_scores"]), candidate["n_conformers"])
+            for scores, identity_score in zip(
+                candidate["conformer_jitter_scores"], candidate["conformer_scores"]
+            ):
+                self.assertEqual(len(scores), 4)
+                self.assertAlmostEqual(scores[0], identity_score, places=12)
+
+            robust = [
+                float(np.mean(values) + np.std(values))
+                for values in candidate["conformer_jitter_scores"]
+            ]
+            self.assertAlmostEqual(candidate["score"], min(robust), places=9)
+            self.assertAlmostEqual(
+                candidate["score_no_jitter"], min(candidate["conformer_scores"]), places=9
+            )
+            self.assertTrue(
+                any(np.std(values) > 1e-12 for values in candidate["conformer_jitter_scores"])
+            )
+
+            # Validation: jitter needs an anchored run and composes with 'best' only.
+            missing_anchor_rc = main(
+                [
+                    "grow",
+                    "--field",
+                    str(build_dir / "field.npz"),
+                    "--plan",
+                    str(build_dir / "growth_plan.json"),
+                    "--metadata",
+                    str(build_dir / "metadata.json"),
+                    "--out-dir",
+                    str(Path(tmp) / "grow_no_anchor"),
+                    "--anchor-jitter",
+                    "2",
+                ]
+            )
+            self.assertEqual(missing_anchor_rc, 2)
+            incompatible_rc = main(
+                common
+                + ["--out-dir", str(Path(tmp) / "grow_robust"), "--anchor-jitter", "2",
+                   "--score-ensemble", "robust"]
+            )
+            self.assertEqual(incompatible_rc, 2)
+
+
+class FunnelTest(unittest.TestCase):
+    def test_clash_only_matches_full_score_when_rdkit_available(self) -> None:
+        try:
+            from rdkit import Chem
+            from rdkit.Chem import AllChem
+            from pocketfield.scoring import _clash_only, _score_candidate
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+
+        mol = Chem.AddHs(Chem.MolFromSmiles("CC(=O)Nc1ccccc1"))
+        AllChem.EmbedMolecule(mol, randomSeed=1)
+        pocket = [
+            {"coord": [0.5, 0.0, 0.0], "radius": 1.7, "name": "CA"},
+            {"coord": [1.5, 0.5, 0.2], "radius": 1.8, "name": "CB"},
+        ]
+        indices = list(range(mol.GetNumAtoms()))
+        full = _score_candidate(
+            mol,
+            np.zeros(3),
+            np.array([1.0, 2.5, 4.0]),
+            np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            np.zeros((1, 3, 3)),
+            ["hydrophobic"],
+            pocket,
+            np.zeros((1, 3)),
+            np.ones((1, 3)),
+            clash_atom_indices=indices,
+        )
+        cheap = _clash_only(mol, pocket, clash_atom_indices=indices)
+        for key in (
+            "clash_score",
+            "clash_score_raw",
+            "clash_max_atom",
+            "clash_score_bb",
+            "clash_score_sc",
+        ):
+            self.assertAlmostEqual(full[key], cheap[key], places=12)
+
+    def test_grow_funnel_keeps_cheapest_clash_conformers_when_rdkit_available(self) -> None:
+        try:
+            import rdkit  # noqa: F401
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = Path(tmp) / "build"
+            grow_dir = Path(tmp) / "grow"
+            build_rc = main(
+                [
+                    "build",
+                    "--protein",
+                    str(ROOT / "examples" / "tiny_receptor.pdb"),
+                    "--ligand",
+                    str(ROOT / "examples" / "tiny_ligand.pdb"),
+                    "--out-dir",
+                    str(build_dir),
+                    "--samples",
+                    "64",
+                    "--sectors",
+                    "12",
+                    "--shells",
+                    "2.5,3.5",
+                    "--top-k",
+                    "6",
+                ]
+            )
+            self.assertEqual(build_rc, 0)
+
+            common = [
+                "grow",
+                "--field",
+                str(build_dir / "field.npz"),
+                "--plan",
+                str(build_dir / "growth_plan.json"),
+                "--metadata",
+                str(build_dir / "metadata.json"),
+                "--anchor-structure",
+                str(ROOT / "examples" / "anchor_dummy.sdf"),
+                "--sectors-per-dummy",
+                "2",
+                "--max-candidates",
+                "5",
+                "--top-sectors",
+                "4",
+                "--fragments-per-sector",
+                "2",
+                "--max-clash-score",
+                "1000",
+                "--max-clash-atom",
+                "1000",
+                "--max-field-score",
+                "10000",
+                "--conformers",
+                "4",
+            ]
+            grow_rc = main(
+                common
+                + [
+                    "--out-dir",
+                    str(grow_dir),
+                    "--funnel-keep",
+                    "2",
+                ]
+            )
+            self.assertEqual(grow_rc, 0)
+
+            candidates = json.loads((grow_dir / "candidates.json").read_text())
+            self.assertEqual(candidates["filters"]["funnel_keep"], 2)
+            self.assertGreater(candidates["candidate_count"], 0)
+            candidate = candidates["candidates"][0]
+            screened = candidate["conformer_funnel_clash_scores"]
+            screened_ids = candidate["conformer_funnel_screened_ids"]
+            kept = candidate["conformer_funnel_kept_ids"]
+            self.assertIsNotNone(screened)
+            self.assertIsNotNone(screened_ids)
+            self.assertEqual(len(screened), len(screened_ids))
+            # Funnel keeps exactly the cheapest-clash subset that was screened.
+            by_id = dict(zip(screened_ids, screened))
+            self.assertEqual(len(kept), min(2, len(screened)))
+            cheapest_ids = sorted(by_id, key=by_id.get)[:2]
+            self.assertEqual(sorted(kept), sorted(cheapest_ids))
+            self.assertEqual(candidate["n_conformers"], len(kept))
+            if candidate["score_ensemble"] == "best":
+                self.assertAlmostEqual(
+                    candidate["score"], min(candidate["conformer_scores"]), places=12
+                )
+
+            negative_rc = main(
+                common
+                + ["--out-dir", str(Path(tmp) / "grow_negative"), "--funnel-keep", "-1"]
+            )
+            self.assertEqual(negative_rc, 2)
+
+
+class EvaluatePoolTest(unittest.TestCase):
+    @staticmethod
+    def _synthetic():
+        from pocketfield.evaluate import canonical_smiles
+
+        names = ["CCO", "CCC", "CCN", "CCCl", "CCBr", "CCF"]
+        pf_score = {name: 0.1 * (index + 1) for index, name in enumerate(names)}
+        # Oracle order A,B,C,E,D,F: matches PF everywhere except swapping D and E.
+        oracle_order = ["CCO", "CCC", "CCN", "CCBr", "CCCl", "CCF"]
+        oracle = {canonical_smiles(name): float(index) for index, name in enumerate(oracle_order)}
+        candidates = [{"smiles": name, "score": pf_score[name]} for name in names]
+        return candidates, oracle
+
+    def test_evaluate_pool_metrics(self) -> None:
+        from pocketfield.evaluate import evaluate_pool
+
+        candidates, oracle = self._synthetic()
+        report = evaluate_pool(candidates, oracle, k_values=(3, 5, 6), scaffolds=False)
+        self.assertEqual(report["n_matched"], 6)
+        # One adjacent swap in six items: 1 - 6*2/(6*35).
+        self.assertAlmostEqual(report["spearman"], 0.942857, places=5)
+
+        by_k = {row["k"]: row for row in report["metrics"]}
+        self.assertEqual(by_k[3]["overlap"], 3)
+        self.assertAlmostEqual(by_k[3]["recall"], 1.0)
+        self.assertAlmostEqual(by_k[3]["enrichment_factor"], 2.0)
+        self.assertAlmostEqual(by_k[3]["ndcg"], 1.0)
+        # D and E swap positions but both stay in the top 5, so the set overlap is full.
+        self.assertEqual(by_k[5]["overlap"], 5)
+        self.assertAlmostEqual(by_k[5]["enrichment_factor"], 1.0 / (5.0 / 6.0))
+        self.assertLess(by_k[5]["ndcg"], 1.0)
+        self.assertEqual(by_k[6]["overlap"], 6)
+        self.assertAlmostEqual(by_k[6]["enrichment_factor"], 1.0)
+        self.assertLess(by_k[6]["ndcg"], 1.0)
+
+    def test_oracle_higher_is_better_flips_orientation(self) -> None:
+        from pocketfield.evaluate import canonical_smiles, evaluate_pool
+
+        names = ["CCO", "CCC", "CCN", "CCCl"]
+        candidates = [
+            {"smiles": name, "score": 0.1 * (index + 1)} for index, name in enumerate(names)
+        ]
+        # Higher is better: the first name gets the largest score and is the oracle's best.
+        oracle = {
+            canonical_smiles(name): float(len(names) - index)
+            for index, name in enumerate(names)
+        }
+        agreeing = evaluate_pool(
+            candidates, oracle, k_values=(2,), scaffolds=False, oracle_higher_is_better=True
+        )
+        self.assertAlmostEqual(agreeing["spearman"], 1.0)
+        self.assertEqual(agreeing["metrics"][0]["overlap"], 2)
+
+        reversed_report = evaluate_pool(
+            candidates, oracle, k_values=(2,), scaffolds=False, oracle_higher_is_better=False
+        )
+        self.assertAlmostEqual(reversed_report["spearman"], -1.0)
+
+    def test_spearman_edge_cases(self) -> None:
+        from pocketfield.evaluate import spearman
+
+        self.assertAlmostEqual(spearman([1, 2, 3, 4], [1, 2, 3, 4]), 1.0)
+        self.assertAlmostEqual(spearman([1, 2, 3, 4], [4, 3, 2, 1]), -1.0)
+        self.assertEqual(spearman([1, 1, 1], [1, 2, 3]), 0.0)
+
+    def test_evaluate_cli_writes_report_when_rdkit_available(self) -> None:
+        try:
+            import rdkit  # noqa: F401
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            smiles = [
+                "c1ccccc1",
+                "Cc1ccccc1",
+                "Oc1ccccc1",
+                "CCc1ccccc1",
+                "c1ccncc1",
+                "C1CCCCC1",
+            ]
+            payload = {
+                "schema": "pocketfield.candidates.v1",
+                "candidates": [
+                    {"smiles": smiles[index], "score": 0.1 * (index + 1)}
+                    for index in range(len(smiles))
+                ],
+                "filters": {"max_candidates": len(smiles)},
+            }
+            candidates_path = tmp_path / "candidates.json"
+            candidates_path.write_text(json.dumps(payload))
+
+            oracle_order = [smiles[4], smiles[0], smiles[1], smiles[2], smiles[3], smiles[5]]
+            oracle_lines = ["smiles,score"] + [
+                f"{name},{index}" for index, name in enumerate(oracle_order)
+            ]
+            oracle_path = tmp_path / "oracle.csv"
+            oracle_path.write_text("\n".join(oracle_lines) + "\n")
+
+            report_path = tmp_path / "report.json"
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                rc = main(
+                    [
+                        "evaluate",
+                        "--candidates",
+                        str(candidates_path),
+                        "--oracle",
+                        str(oracle_path),
+                        "--k",
+                        "3,6",
+                        "--min-scaffold-size",
+                        "1",
+                        "--json-out",
+                        str(report_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = json.loads(report_path.read_text())
+            self.assertEqual(report["schema"], "pocketfield.evaluate.v1")
+            self.assertEqual(report["n_matched"], 6)
+            self.assertTrue(report["pool_truncated"])
+            self.assertIsNotNone(report["scaffolds"])
+            murcko = report["scaffolds"]["murcko"]
+            self.assertEqual(murcko["n_scaffolds"], 3)
+            groups = {group["scaffold"]: group for group in murcko["groups"]}
+            self.assertEqual(groups["c1ccccc1"]["n"], 4)
+
+            output = buffer.getvalue()
+            self.assertIn("WARNING", output)
+            self.assertIn("Scaffolds", output)
 
 
 if __name__ == "__main__":
