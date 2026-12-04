@@ -44,6 +44,8 @@ RDLogger.DisableLog("rdApp.*")
 FP_RADIUS = 2
 FP_BITS = 1024
 
+# Local-checkout default; the project is public at
+# https://github.com/sun1103/frase_rich (override with --frase-root).
 DEFAULT_FRASE_ROOT = Path("/Users/mai/Software/frase_rich")
 DEFAULT_FRASE_WORK = DEFAULT_FRASE_ROOT / "work"
 DEFAULT_INDEX_CHUNKS = [
