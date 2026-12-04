@@ -2197,5 +2197,297 @@ class EvaluatePoolTest(unittest.TestCase):
             self.assertIn("Scaffolds", output)
 
 
+class HotspotTest(unittest.TestCase):
+    @staticmethod
+    def _pocket_atoms():
+        return [
+            {"chain": "A", "residue_id": 10, "residue": "ALA", "coord": [0.0, 0.0, 0.0]},
+            {"chain": "A", "residue_id": 20, "residue": "GLY", "coord": [100.0, 0.0, 0.0]},
+        ]
+
+    @staticmethod
+    def _points_and_energies():
+        # One shell, four placements around residue A; residue B is far away.
+        points = np.asarray(
+            [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]]],
+            dtype=np.float64,
+        )
+        # Probe 0 is uniformly weak; probe 1 makes the first two placements favorable.
+        energies = np.asarray(
+            [
+                [[[1.0, 1.0, 1.0, 1.0]]],
+                [[[-5.0, -5.0, 1.0, 1.0]]],
+            ],
+            dtype=np.float64,
+        )
+        return points, energies
+
+    def test_residue_classification(self) -> None:
+        from pocketfield.hotspots import residue_hotspots
+
+        points, energies = self._points_and_energies()
+        report = residue_hotspots(
+            self._pocket_atoms(),
+            points,
+            energies,
+            contact_distance=4.0,
+            favorable_energy=0.0,
+            strong_energy=-4.0,
+            min_contacts=2,
+        )
+        by_id = {entry["residue_id"]: entry for entry in report["residues"]}
+        anchor = by_id[10]
+        self.assertEqual(anchor["n_contacts"], 4)
+        self.assertEqual(anchor["n_favorable"], 2)
+        self.assertAlmostEqual(anchor["pi_percent"], 50.0)
+        self.assertAlmostEqual(anchor["mean_energy"], -5.0)
+        self.assertEqual(anchor["category"], "Anchor")
+        buried = by_id[20]
+        self.assertEqual(buried["n_contacts"], 0)
+        self.assertEqual(buried["pi_percent"], 0.0)
+        self.assertEqual(buried["category"], "Non-hotspot")
+        self.assertAlmostEqual(report["mean_pi"], 25.0)
+        self.assertEqual(report["summary"]["Anchor"], 1)
+        self.assertEqual(report["summary"]["Non-hotspot"], 1)
+        self.assertEqual(report["residues"][0]["residue_id"], 10)
+
+    def test_min_contacts_zeroes_sparse_residues(self) -> None:
+        from pocketfield.hotspots import residue_hotspots
+
+        points, energies = self._points_and_energies()
+        report = residue_hotspots(
+            self._pocket_atoms(), points, energies, min_contacts=5
+        )
+        by_id = {entry["residue_id"]: entry for entry in report["residues"]}
+        self.assertEqual(by_id[10]["n_contacts"], 4)
+        self.assertEqual(by_id[20]["n_contacts"], 0)
+        for entry in report["residues"]:
+            self.assertEqual(entry["n_favorable"], 0)
+            self.assertEqual(entry["pi_percent"], 0.0)
+            self.assertEqual(entry["mean_energy"], 0.0)
+            self.assertEqual(entry["category"], "Non-hotspot")
+
+    def test_ligand_contact_residues(self) -> None:
+        from pocketfield.hotspots import ligand_contact_residues
+
+        residue_atoms = {
+            ("A", 10, "ALA"): np.asarray([[0.0, 0.0, 0.0]]),
+            ("A", 20, "GLY"): np.asarray([[10.0, 0.0, 0.0]]),
+        }
+        ligand = np.asarray([[1.0, 0.0, 0.0]])
+        contacted = ligand_contact_residues(residue_atoms, ligand, 4.0)
+        self.assertEqual(contacted, [("A", 10, "ALA")])
+
+    def test_hotspots_cli_writes_report(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        points, energies = self._points_and_energies()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            field_path = tmp_path / "field.npz"
+            np.savez(field_path, points=points, energies=energies)
+            metadata_path = tmp_path / "metadata.json"
+            metadata_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "pocketfield.build.v1",
+                        "pocket_atoms": self._pocket_atoms(),
+                    }
+                )
+            )
+            report_path = tmp_path / "hotspots.json"
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                rc = main(
+                    [
+                        "hotspots",
+                        "--field",
+                        str(field_path),
+                        "--metadata",
+                        str(metadata_path),
+                        "--min-contacts",
+                        "2",
+                        "--json-out",
+                        str(report_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = json.loads(report_path.read_text())
+            self.assertEqual(report["schema"], "pocketfield.hotspots.v1")
+            self.assertEqual(report["summary"]["Anchor"], 1)
+            self.assertIn("Anchor", buffer.getvalue())
+
+    def test_hotspots_cli_requires_pocket_atoms(self) -> None:
+        points, energies = self._points_and_energies()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            field_path = tmp_path / "field.npz"
+            np.savez(field_path, points=points, energies=energies)
+            metadata_path = tmp_path / "metadata.json"
+            metadata_path.write_text(json.dumps({"schema": "pocketfield.build.v1"}))
+            rc = main(
+                [
+                    "hotspots",
+                    "--field",
+                    str(field_path),
+                    "--metadata",
+                    str(metadata_path),
+                ]
+            )
+            self.assertEqual(rc, 2)
+
+
+class MixedBankSelectTest(unittest.TestCase):
+    def _module(self):
+        try:
+            import rdkit  # noqa: F401
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+        import sys
+
+        root = str(ROOT)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import mixed_bank_select
+
+        return mixed_bank_select
+
+    def test_derives_fragment_from_ligand_minus_anchor(self) -> None:
+        from rdkit import Chem
+
+        module = self._module()
+        ligand = Chem.MolFromSmiles("c1ccccc1CCC(=O)O")
+        anchor = Chem.MolFromSmiles("c1ccccc1[*:1]")
+        frag = module._derive_fragment_from_ligand(ligand, anchor)
+        self.assertEqual(frag["n_heavy"], 5)
+        self.assertEqual(frag["attach_element"], "C")
+        self.assertEqual(frag["attach_idx"], 0)
+        self.assertEqual(Chem.MolToSmiles(frag["mol"]), "CCC(=O)O")
+
+    def test_attachment_resolution_from_parent(self) -> None:
+        module = self._module()
+        resolved = module._attach_index_from_parent(
+            "O=CNc1nccs1",
+            "O=C(Nc1nccs1)C(c1cc(F)ccc1O)N1Cc2ccccc2C1=O",
+            {"C"},
+        )
+        self.assertEqual(resolved, (1, "C"))
+        self.assertIsNone(
+            module._attach_index_from_parent(
+                "O=CNc1nccs1",
+                "O=C(Nc1nccs1)C(c1cc(F)ccc1O)N1Cc2ccccc2C1=O",
+                {"N"},
+            )
+        )
+
+    def test_reference_fragment_argument_maps_dummy(self) -> None:
+        module = self._module()
+        frag = module._fragment_from_argument("[*:1]CC(=O)O", None, None)
+        self.assertEqual(frag["attach_idx"], 0)
+        self.assertEqual(frag["attach_element"], "C")
+        self.assertEqual(frag["n_heavy"], 4)
+
+    def test_dummy_marked_smiles_maps_attachment(self) -> None:
+        from rdkit import Chem
+
+        module = self._module()
+        marked = module._with_dummy_marks(Chem.MolFromSmiles("CCC(=O)O"), 0)
+        smiles = module._mapped_smiles(marked)
+        self.assertIsNotNone(smiles)
+        parsed = Chem.MolFromSmiles(smiles)
+        dummies = [a for a in parsed.GetAtoms() if a.GetAtomicNum() == 0]
+        self.assertEqual(len(dummies), 1)
+        self.assertEqual(dummies[0].GetAtomMapNum(), 1)
+        self.assertEqual(len(dummies[0].GetNeighbors()), 1)
+
+    def test_mix_balances_arms_and_deduplicates(self) -> None:
+        module = self._module()
+
+        def record(name, arm, canonical):
+            return {"name": name, "arm": arm, "_canonical": canonical}
+
+        reference = [record(f"r{i}", "reference", f"r{i}") for i in range(3)]
+        novel = [
+            record("n0", "novel", "r0"),
+            record("n1", "novel", "n1"),
+            record("n2", "novel", "n2"),
+        ]
+        chosen = module._mix(reference, novel, 4, 0.5)
+        self.assertEqual(len(chosen), 4)
+        self.assertEqual(sum(1 for row in chosen if row["arm"] == "reference"), 2)
+        self.assertEqual(sum(1 for row in chosen if row["arm"] == "novel"), 2)
+        self.assertNotIn("n0", {row["name"] for row in chosen})
+
+    def test_expand_unassigned_attachment_stereo_only(self) -> None:
+        from rdkit import Chem
+
+        module = self._module()
+        rows = [
+            {"name": "native", "smiles": "O=C(Nc1nccs1)C(c1cc(F)ccc1O)[*:1]", "arm": "reference"},
+            {"name": "linear", "smiles": "O=C(CC[*:1])Nc1nccs1", "arm": "reference"},
+            {"name": "ring", "smiles": "c1ccc([*:1])cn1", "arm": "reference"},
+            {"name": "specified", "smiles": "O=C(Nc1nccs1)[C@@H](c1cc(F)ccc1O)[*:1]", "arm": "reference"},
+        ]
+        expanded = module._expand_attachment_stereo(rows)
+        names = {row["name"] for row in expanded}
+        self.assertEqual(names, {"native_cw", "native_ccw", "linear", "ring", "specified"})
+        variants = [row for row in expanded if row["name"].startswith("native_")]
+        self.assertEqual(len({row["smiles"] for row in variants}), 2)
+        for row in variants:
+            parsed = Chem.MolFromSmiles(row["smiles"])
+            dummies = [a for a in parsed.GetAtoms() if a.GetAtomicNum() == 0]
+            self.assertEqual(len(dummies), 1)
+            self.assertTrue(any(a.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
+                                for a in parsed.GetAtoms()))
+
+
+class LibraryFragmentStereoTest(unittest.TestCase):
+    def test_expand_attachment_stereo_is_opt_in(self) -> None:
+        try:
+            from rdkit import Chem
+        except ImportError:
+            self.skipTest("RDKit is not available in this Python environment.")
+        import csv
+        import tempfile
+        from pathlib import Path
+
+        from pocketfield.library import load_fragments
+
+        rows = [
+            {"name": "native", "smiles": "O=C(Nc1nccs1)C(c1cc(F)ccc1O)[*:1]", "probes": ""},
+            {"name": "linear", "smiles": "O=C(CC[*:1])Nc1nccs1", "probes": ""},
+            {"name": "ring", "smiles": "c1ccc([*:1])cn1", "probes": ""},
+            {"name": "specified", "smiles": "O=C(Nc1nccs1)[C@@H](c1cc(F)ccc1O)[*:1]", "probes": ""},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fragments.csv"
+            with path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=["name", "smiles", "probes"])
+                writer.writeheader()
+                writer.writerows(rows)
+
+            default = load_fragments(path)
+            self.assertEqual([f.name for f in default],
+                             ["native", "linear", "ring", "specified"])
+
+            expanded = load_fragments(path, expand_attachment_stereo=True)
+            names = [f.name for f in expanded]
+            self.assertEqual(sorted(names),
+                             ["linear", "native_ccw", "native_cw", "ring", "specified"])
+            variants = [f for f in expanded if f.name.startswith("native_")]
+            self.assertEqual(len({f.smiles for f in variants}), 2)
+            for fragment in variants:
+                mol = Chem.MolFromSmiles(fragment.smiles)
+                self.assertTrue(any(
+                    atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
+                    for atom in mol.GetAtoms()
+                ))
+
+        self.assertEqual(
+            load_fragments(expand_attachment_stereo=True), list(load_fragments())
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -59,13 +59,67 @@ LINKERS = [
 ]
 
 
-def load_fragments(path: str | Path | None = None) -> list[Fragment]:
+def load_fragments(
+    path: str | Path | None = None, *, expand_attachment_stereo: bool = False
+) -> list[Fragment]:
     if path is None:
-        return FRAGMENTS
-    return [
-        Fragment(name=name, smiles=smiles, probes=probes)
-        for name, smiles, probes in _load_rows(path, "Fragment")
-    ]
+        fragments = list(FRAGMENTS)
+    else:
+        fragments = [
+            Fragment(name=name, smiles=smiles, probes=probes)
+            for name, smiles, probes in _load_rows(path, "Fragment")
+        ]
+    if not expand_attachment_stereo:
+        return fragments
+    return _expand_attachment_stereo(fragments)
+
+
+def _expand_attachment_stereo(fragments: list[Fragment]) -> list[Fragment]:
+    """Duplicate fragments whose attachment atom is an unassigned stereocenter.
+
+    ETKDG samples both configurations across conformers for an unassigned
+    center, but the conformer funnel can drop the better one. Explicit CW/CCW
+    variants guarantee each configuration is searched independently.
+    """
+    try:
+        from rdkit import Chem
+    except ImportError as exc:  # pragma: no cover - RDKit is required for grow
+        raise RuntimeError("RDKit is required to expand attachment stereochemistry.") from exc
+
+    expanded: list[Fragment] = []
+    for fragment in fragments:
+        mol = Chem.MolFromSmiles(fragment.smiles)
+        if mol is None:
+            expanded.append(fragment)
+            continue
+        try:
+            dummy = _find_dummy(mol, 1)
+        except ValueError:
+            expanded.append(fragment)
+            continue
+        attach = dummy.GetNeighbors()[0].GetIdx()
+        centers = dict(
+            Chem.FindMolChiralCenters(
+                mol, includeUnassigned=True, useLegacyImplementation=False
+            )
+        )
+        if centers.get(attach) != "?":
+            expanded.append(fragment)
+            continue
+        for tag, label in (
+            (Chem.ChiralType.CHI_TETRAHEDRAL_CW, "cw"),
+            (Chem.ChiralType.CHI_TETRAHEDRAL_CCW, "ccw"),
+        ):
+            variant = Chem.RWMol(mol)
+            variant.GetAtomWithIdx(attach).SetChiralTag(tag)
+            expanded.append(
+                Fragment(
+                    name=f"{fragment.name}_{label}",
+                    smiles=Chem.MolToSmiles(variant),
+                    probes=fragment.probes,
+                )
+            )
+    return expanded
 
 
 def load_linkers(path: str | Path | None = None) -> list[Linker]:

@@ -155,6 +155,40 @@ python -m pocketfield.cli evaluate \
 
 Compares PocketField's 3D ranking with an external oracle (docking score, experimental label, or a costlier scorer) on the shared molecules and reports Spearman, top-K overlap / recall, enrichment factor, NDCG, and a Murcko-scaffold breakdown. `--oracle-higher-is-better` flips the oracle orientation (default: lower is better, as for docking). Run `grow` with a large `--max-candidates` first — a truncated pool biases the head metrics, and the command warns when the pool size hits the cap. The scaffold split is whole-molecule Murcko (or `murcko_generic`) chemistry; with a fixed anchor every candidate shares the anchor rings, so groups reflect the full molecule, not just the grown arm.
 
+### 8. Residue hotspots (diagnostic)
+
+```bash
+python -m pocketfield.cli hotspots \
+  --field out/pocket_001/field/field.npz \
+  --metadata out/pocket_001/field/metadata.json \
+  --reference-ligand ligand.pdb \
+  --json-out out/pocket_001/field/hotspots.json
+```
+
+Summarizes a built probe field per pocket residue, mirroring the PI/energy hotspot split from FMOPhore. Each field placement is attributed to every residue with an atom within `--contact-distance` (default 4.0 Å). PI% is the fraction of those placements whose best probe energy is favorable (`--favorable-energy`, default 0); `mean_energy` averages that best energy over the favorable placements only. Residues with `--min-contacts` (default 5) or fewer placements, or with no favorable placement, get PI% = 0. Residues are split at the pocket mean PI and at `--energy-cutoff` (default −4.0 kcal/mol): **Anchor** (accessible + strong), **Accessible** (accessible + weak), **Transient** (buried + strong), **Non-hotspot**. `--reference-ligand` (PDB/SDF/MOL) adds a crystal-contact recall block.
+
+This is reporting only — it does not affect scoring, ranking, or growth. Treat the categories as a field-derived description, not a validated predictor: on the 6DUK and 1M17 fields, ligand-contact high-PI recall was 73% and 83%, but the fraction of a grown arm's contacts landing on Anchor/high-PI residues showed no meaningful correlation with candidate score (Spearman −0.14 to +0.10).
+
+### 9. Mixed fragment library from the local bank
+
+```bash
+python mixed_bank_select.py \
+  --reference-ligand out/pocket_001/ligand.sdf \
+  --anchor-structure out/pocket_001/anchor_core.sdf \
+  --protein out/pocket_001/receptor_A.pdb \
+  --output out/pocket_001/mixed_fragments.csv
+
+python -m pocketfield.cli grow ... \
+  --mode fragment \
+  --fragment-library out/pocket_001/mixed_fragments.csv
+```
+
+Builds a fragment library from two sources and mixes them. **Reference-like** candidates come from `frag_terminal_rigorous` in the local Postgres bank (`--bank-dsn`, default `postgresql://localhost:5432/fragenv`), ranked by Morgan radius 2 / 1024-bit Tanimoto to the reference fragment F, fusing a global and an attachment-marked fingerprint (reciprocal-rank fusion; `--reference-min-tanimoto`, default 0.2). **Novel** candidates come from a `frase_rich` weighted triplet index: the reference fragment's pocket-environment fingerprint is queried against the index files (`--index`; defaults to the `rich_pocket_pdbbind` + `rich_pocket_rcsbq0..3` chunks under `frase_rich/work`), the same PDB is excluded, and fragments more than `--novel-max-tanimoto` (default 0.6) similar to F are rejected. `--reference-fraction` (default 0.5) sets the mix; a shortfall in one arm is filled from the other.
+
+F is the part of the reference ligand that was replaced, i.e. the ligand minus the anchor core (`--reference-ligand` + `--anchor-structure`). It is derived from the posed ligand so the environment query stays in the pocket frame. `--reference-fragment` accepts an explicit F instead: a SMILES with one `[*:1]`, or a posed SDF (with `--reference-attach-atom` when it has no dummy). A SMILES-only F still needs `--reference-ligand` (for coordinates) when the novel arm is enabled, and `--protein` (or `--pdb-id`) is required to build the environment. Common gates: exactly one attachment, attachment element matching F (`--attach-element`), and a heavy-atom band of `n_F ± 8` (`--heavy-min`/`--heavy-max`). The reference bank's rigorous terminal fragments top out at 12 heavy atoms, so on a large F the bank arm supplies only the smaller analogs.
+
+The output is a normal PocketField fragment CSV: `smiles` carries a mapped `[*:1]`, `probes` is derived from the atom types, and `name`/`arm`/`mode`/`score`/`source` plus per-arm similarity columns are extra metadata ignored by the loader. `score` is not comparable across arms (RRF fusion for reference, weighted environment overlap for novel). This path needs RDKit, `psql`, and the `frase_rich` checkout (`--frase-root`); it does not import `frase_rich.patent_place`, so `pyarrow` is not required.
+
 ---
 
 ## Important Options
@@ -182,6 +216,7 @@ Compares PocketField's 3D ranking with an external oracle (docking score, experi
 --linker-library examples/linkers.csv
 --fragment-library examples/fragments.csv
 --branch-fragments branches.json  # per-dummy fragment libraries: {"1": "aryl.csv", "2": "amide.csv"}
+--expand-attachment-stereo  # duplicate fragments with an unassigned attachment stereocenter into cw/ccw variants
 --growth-depth 3
 --request-limit 5000
 --max-heavy-atoms 45   # optional hard cap; off by default (soft size penalty ranks)
@@ -221,7 +256,7 @@ Compares PocketField's 3D ranking with an external oracle (docking score, experi
 
 | Module | Role |
 |--------|------|
-| `pocketfield/cli.py` | Command-line entry point — `build`, `grow`, `design`, `fragments`, `inspect`, `evaluate` |
+| `pocketfield/cli.py` | Command-line entry point — `build`, `grow`, `design`, `fragments`, `inspect`, `evaluate`, `hotspots` |
 | `pocketfield/atoms.py` | PDB parsing, atom typing, pocket-atom selection by radius |
 | `pocketfield/sphere.py` | Fibonacci sphere directions, shell sampling, numeric arg parsing |
 | `pocketfield/probes.py` | Chemical probe definitions (hydrophobic, donor, acceptor, ±charge) |
@@ -236,6 +271,7 @@ Compares PocketField's 3D ranking with an external oracle (docking score, experi
 | `pocketfield/rdkit_grow.py` | `pocketfield grow` orchestrator — embedding, scoring, candidate assembly |
 | `pocketfield/scoring.py` | Candidate field/clash scoring against the pocket field |
 | `pocketfield/evaluate.py` | External-oracle ranking metrics (top-K recall, EF, NDCG) and Murcko scaffold split |
+| `pocketfield/hotspots.py` | Residue-level PI/energy hotspot classification from a built probe field |
 | `pocketfield/attention.py` | Multi-head cross-attention fragment re-ranking (no learned params) |
 | `pocketfield/solvation.py` | OBC-GBSA implicit-solvent free energy (pure NumPy) |
 | `pocketfield/linker_export.py` | Linker SMILES normalization (`[*:1]`/`[*:2]`) and probe annotation |
@@ -251,6 +287,7 @@ Compares PocketField's 3D ranking with an external oracle (docking score, experi
 | `scripts/demo_attention.py` | Demonstrates the production cross-attention re-ranking |
 | `scripts/export_linkers.py` | Exports linker SMILES from an external database to a PocketField CSV |
 | `scripts/prepare_arm_fragments.py` | Converts docked ARM fragments (plain SMILES) into a `[*:1]`-capped PocketField fragment library |
+| `mixed_bank_select.py` | Mixes bank 2D analogs and `frase_rich` environment hits into a PocketField fragment CSV |
 
 ---
 
@@ -330,6 +367,8 @@ smiles
 ```
 
 Each referenced library must use `[*:1]` dummies (validated at load). Under the default `--drop-2d` this applies to every anchor map, so single growth on map 1 only samples `aryl.csv` and map 2 only `amide.csv`; pair growth draws one fragment from each, filling both dummies in one molecule. Dummies absent from the map fall back to the shared `--fragment-library`. The union of all libraries supplies fragment-level features and 2D reference stats; per-dummy rankings under `--no-drop-2d` come from that dummy's own library. Unknown map keys are rejected.
+
+**Attachment stereochemistry (`--expand-attachment-stereo`, off by default).** With a one-dummy exit, a fragment whose attachment atom carries two heavy substituents introduces a new stereocenter. RDKit ETKDG samples both configurations across conformers for an unassigned center, but the conformer funnel (`--conformers`, `--funnel-keep`) can drop the better one before scoring. This flag duplicates each such fragment into explicit `_cw`/`_ccw` variants (stated SMILES, same probes, names suffixed) so each configuration is searched independently; fragments that already specify the center or have none (linear/sp2 attachments) pass through unchanged. Applies to `--fragment-library` and every `--branch-fragments` library. Expect a modest attempt increase proportional to the unassigned-stereocenter fraction (roughly a fifth of a bank-like library in practice). The choice is recorded as `filters.expand_attachment_stereo` in `candidates.json`.
 
 **Linker exit-vector geometry.** Alongside its span, each linker's attachment geometry is recorded: the angle between the mean inward directions at its two attachment atoms (averaged over non-dummy heavy neighbours, so ring attachments are handled). The angle is sign-invariant: a para-phenylene is ≈ 180° (linear), meta ≈ 120° (bent), ortho ≈ 60°. Bridge candidate records expose it as `linker_geometry.exit_angle_mean/min/max` (300 K conformer envelope), next to `target_span`/`linker_span`/`span_error`. These are **metadata only** — no ranking or filtering consumes them. Span and angle samples cache in `<linker-library>.spans.v3.json` keyed by `smiles||conformers`; an existing `.spans.v2.json` still loads (spans only, angles stay `None` until the linker is re-embedded).
 

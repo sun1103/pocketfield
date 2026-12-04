@@ -182,6 +182,7 @@ def grow_candidates(
     local_radii: str = "1.5,2.5,3.5,4.5",
     branch_fragments: str | Path | None = None,
     feature_log: str | Path | None = None,
+    expand_attachment_stereo: bool = False,
 ) -> dict[str, Any]:
     try:
         from rdkit import Chem, Geometry
@@ -250,7 +251,9 @@ def grow_candidates(
     field_mins = energies.min(axis=2)   # (n_probes, n_shells)
     field_cap = 50.0  # kcal/mol above minimum saturates at 1.0
     field_ranges = np.full_like(field_mins, field_cap)
-    fragments = load_fragments(fragment_library)
+    fragments = load_fragments(
+        fragment_library, expand_attachment_stereo=expand_attachment_stereo
+    )
     _validate_fragment_library(Chem, fragments)
 
     # Per-dummy fragment sets. ``--branch-fragments`` is a JSON map of dummy
@@ -263,7 +266,9 @@ def grow_candidates(
         if not isinstance(spec, dict):
             raise ValueError("--branch-fragments must be a JSON object mapping map number to library path.")
         for key, lib_path in spec.items():
-            lib = load_fragments(lib_path)
+            lib = load_fragments(
+                lib_path, expand_attachment_stereo=expand_attachment_stereo
+            )
             _validate_fragment_library(Chem, lib)
             branch_libs[int(key)] = lib
         unknown = set(branch_libs) - set(anchor_maps)
@@ -1102,6 +1107,7 @@ def grow_candidates(
             "linker_conformers": linker_conformers,
             "funnel_keep": funnel_keep,
             "retro_rules": str(retro_rules) if retro_rules else None,
+            "expand_attachment_stereo": expand_attachment_stereo,
         },
         "fragment_library": str(fragment_library) if fragment_library else "built-in",
         "linker_library": str(linker_library) if linker_library else "built-in",

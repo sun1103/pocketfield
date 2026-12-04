@@ -16,6 +16,7 @@ from pocketfield.atoms import (
 )
 from pocketfield.evaluate import evaluate_files
 from pocketfield.field import compute_field
+from pocketfield.hotspots import hotspots_from_files
 from pocketfield.io import write_json
 from pocketfield.plan import build_growth_plan
 from pocketfield.probes import get_probes
@@ -41,6 +42,8 @@ def main(argv: list[str] | None = None) -> int:
             inspect_outputs(args)
         elif args.command == "evaluate":
             evaluate_outputs(args)
+        elif args.command == "hotspots":
+            hotspots_outputs(args)
         else:
             parser.error("missing command")
     except Exception as exc:
@@ -208,6 +211,7 @@ def grow(args: argparse.Namespace) -> None:
         local_directions=args.local_directions,
         local_radii=args.local_radii,
         branch_fragments=args.branch_fragments,
+        expand_attachment_stereo=args.expand_attachment_stereo,
     )
     out_dir = Path(args.out_dir)
     print(f"Wrote {out_dir / 'candidates.sdf'}")
@@ -297,6 +301,7 @@ def design(args: argparse.Namespace) -> None:
             local_directions=args.local_directions,
             local_radii=args.local_radii,
             branch_fragments=args.branch_fragments,
+            expand_attachment_stereo=args.expand_attachment_stereo,
         )
     )
 
@@ -331,6 +336,71 @@ def evaluate_outputs(args: argparse.Namespace) -> None:
     if args.json_out:
         write_json(args.json_out, report)
         print(f"Wrote {args.json_out}")
+
+
+def hotspots_outputs(args: argparse.Namespace) -> None:
+    report = hotspots_from_files(
+        args.field,
+        args.metadata,
+        reference_ligand=args.reference_ligand,
+        contact_distance=args.contact_distance,
+        favorable_energy=args.favorable_energy,
+        strong_energy=args.energy_cutoff,
+        min_contacts=args.min_contacts,
+    )
+    _print_hotspot_report(report, top=args.top)
+    if args.json_out:
+        write_json(args.json_out, report)
+        print(f"Wrote {args.json_out}")
+
+
+def _print_hotspot_report(report: dict, top: int) -> None:
+    params = report["parameters"]
+    summary = report["summary"]
+    print(
+        f"Hotspot residues (mean PI {report['mean_pi']:.1f}%, "
+        f"favorable <= {params['favorable_energy']:.1f}, "
+        f"strong <= {params['strong_energy']:.1f} kcal/mol)"
+    )
+    print(
+        "  "
+        + "  ".join(
+            f"{name} {summary.get(name, 0)}"
+            for name in ("Anchor", "Accessible", "Transient", "Non-hotspot")
+        )
+    )
+    header = f"  {'residue':<10}{'chain':>6}{'PI%':>7}{'mean_E':>8}{'fav/contacts':>14}  {'category':<12}"
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+    for entry in report["residues"][: max(1, top)]:
+        label = f"{entry['residue']}{entry['residue_id']}"
+        favored = f"{entry['n_favorable']}/{entry['n_contacts']}"
+        print(
+            f"  {label:<10}{entry['chain']:>6}{entry['pi_percent']:>7.1f}"
+            f"{entry['mean_energy']:>8.2f}{favored:>14}  {entry['category']:<12}"
+        )
+    ligand = report.get("reference_ligand")
+    if ligand:
+        contacted = ligand["contacted_residues"]
+        missed = [
+            f"{item['residue']}{item['residue_id']}"
+            for item in contacted
+            if not any(
+                entry["pi_percent"] >= report["mean_pi"]
+                and entry["chain"] == item["chain"]
+                and entry["residue_id"] == item["residue_id"]
+                for entry in report["residues"]
+            )
+        ]
+        print(
+            f"Reference ligand contacts {ligand['n_contacts']} residues; "
+            f"high-PI recall {ligand['contacted_high_pi']}/{ligand['n_contacts']} "
+            f"({100.0 * ligand['recall_high_pi']:.0f}%), "
+            f"Anchor recall {ligand['contacted_anchors']}/{ligand['n_contacts']} "
+            f"({100.0 * ligand['recall_anchor']:.0f}%)"
+        )
+        if missed:
+            print(f"  contacted but not high-PI: {', '.join(missed)}")
 
 
 def _print_evaluate_report(report: dict) -> None:
@@ -751,6 +821,45 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     evaluate_parser.add_argument("--top", type=int, default=10, help="Scaffold groups to print.")
     evaluate_parser.add_argument("--json-out", help="Optional path to write the evaluation report JSON.")
+
+    hotspots_parser = subparsers.add_parser(
+        "hotspots",
+        help="classify pocket residues from probe-field placements",
+    )
+    hotspots_parser.add_argument("--field", required=True, help="field.npz from pocketfield build.")
+    hotspots_parser.add_argument(
+        "--metadata", required=True, help="metadata.json from pocketfield build."
+    )
+    hotspots_parser.add_argument(
+        "--reference-ligand",
+        help="Optional 3D ligand (PDB/SDF/MOL); report which contacted residues are high-PI.",
+    )
+    hotspots_parser.add_argument(
+        "--contact-distance",
+        type=float,
+        default=4.0,
+        help="Maximum probe-placement or ligand-atom distance to a residue (A). Default: 4.",
+    )
+    hotspots_parser.add_argument(
+        "--favorable-energy",
+        type=float,
+        default=0.0,
+        help="Probe placement counts as favorable at or below this energy (kcal/mol). Default: 0.",
+    )
+    hotspots_parser.add_argument(
+        "--energy-cutoff",
+        type=float,
+        default=-4.0,
+        help="Mean favorable energy at or below this is 'strong' (kcal/mol). Default: -4.",
+    )
+    hotspots_parser.add_argument(
+        "--min-contacts",
+        type=int,
+        default=5,
+        help="Residues with fewer probe contacts score PI 0. Default: 5.",
+    )
+    hotspots_parser.add_argument("--top", type=int, default=20, help="Residues to print.")
+    hotspots_parser.add_argument("--json-out", help="Optional path to write the hotspot report JSON.")
     return parser
 
 
@@ -1031,6 +1140,14 @@ def _add_grow_arguments(parser: argparse.ArgumentParser, include_inputs: bool = 
     parser.add_argument(
         "--fragment-library",
         help="Optional .json, .jsonl, or .csv fragment library. Only smiles is required.",
+    )
+    parser.add_argument(
+        "--expand-attachment-stereo",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Duplicate fragments whose attachment atom is an unassigned stereocenter "
+        "into explicit cw/ccw variants, so each configuration is searched independently. "
+        "Default off.",
     )
     parser.add_argument(
         "--branch-fragments",
